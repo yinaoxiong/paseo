@@ -1,3 +1,4 @@
+/* eslint-disable paseo/require-poll-timeout */
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +9,7 @@ import { AgentManager } from "../agent-manager.js";
 import { toAgentPayload } from "../agent-projections.js";
 import { TestAgentStorage as AgentStorage } from "../../test-utils/agent-storage.js";
 import { featuresFromControls } from "@getpaseo/protocol/option-controls";
-import { convertLegacyOptions } from "../option-controls.js";
+import { convertLegacyOptions, applyProviderOptionsPatch } from "../option-controls.js";
 import type {
   AgentClient,
   AgentSession,
@@ -1181,4 +1182,726 @@ describe("Codex app-server provider controls", () => {
       }),
     });
   });
+});
+
+const CONTEXT_MODELS = [
+  {
+    slug: "gpt-5.4",
+    context_window: 500000,
+    max_context_window: 872000,
+    effective_context_window_percent: 95,
+  },
+];
+
+function contextHarness(
+  value = "default",
+  options: {
+    failResume?: boolean;
+    failCompact?: boolean;
+    terminals?: () => unknown;
+    max?: number;
+    goal?: { status: string };
+  } = {},
+) {
+  const servers = Array.from({ length: 5 }, (_, index) =>
+    createFakeCodexAppServer({
+      "thread/resume": () =>
+        index === 1 && options.failResume
+          ? { __jsonRpcError: { code: -32000, message: "resume refused" } }
+          : {},
+      "thread/goal/get": () => ({ goal: options.goal ?? null }),
+      "thread/backgroundTerminals/list": () =>
+        options.terminals?.() ?? { data: [], nextCursor: null },
+      "thread/compact/start": () =>
+        options.failCompact ? { __jsonRpcError: { code: -32000, message: "compact refused" } } : {},
+      "collaborationMode/list": () => ({ data: TEST_COLLABORATION_MODES }),
+      "model/list": () => ({ data: TEST_SPEED_MODELS }),
+    }),
+  );
+  let spawns = 0;
+  const session = new CodexAppServerAgentSession(
+    createConfig({ providerOptions: { context_window: value } }),
+    null,
+    createTestLogger(),
+    async () => servers[spawns++]!.child,
+    {
+      loadContextModels: async () =>
+        options.max ? [{ ...CONTEXT_MODELS[0]!, max_context_window: options.max }] : CONTEXT_MODELS,
+    },
+    false,
+    Boolean(options.goal),
+  );
+  observeContextOptions(session, { context_window: value });
+  return { session, servers, spawns: () => spawns };
+}
+
+// AgentSession now separates controls from accepted values. This test consumer follows
+// the public applyOptions contract, then uses the official legacy projection unchanged.
+// Native requests/status checks below independently verify what the provider actually ran.
+const contextOptions = new WeakMap<AgentSession, Record<string, unknown>>();
+function observeContextOptions(
+  session: CodexAppServerAgentSession,
+  initial: Record<string, unknown>,
+) {
+  contextOptions.set(session, initial);
+  const apply = session.applyOptions.bind(session);
+  session.applyOptions = async (patch) => {
+    const ended = await apply(patch);
+    contextOptions.set(
+      session,
+      applyProviderOptionsPatch({
+        options: contextOptions.get(session),
+        patch: { ...patch, ...ended },
+      }),
+    );
+    return ended;
+  };
+}
+function contextFeature(session: AgentSession) {
+  const options = contextOptions.get(session);
+  if (!options) throw new Error("Missing context test consumer");
+  return featuresFromControls({ controls: session.controls, options }).find(
+    (f) => f.id === "context_window",
+  );
+}
+
+function countRequests(server: FakeCodexAppServer, method: string): number {
+  return server.requests().filter((request) => request.method === method).length;
+}
+
+function hasRequest(server: FakeCodexAppServer, method: string): boolean {
+  return server.requests().some((request) => request.method === method);
+}
+
+function requestConfig(server: FakeCodexAppServer, method: string) {
+  const request = server.requests().find((r) => r.method === method);
+  return (request?.params as Record<string, unknown> | undefined)?.config;
+}
+
+describe("Codex context window", () => {
+  test("an unsupported saved preference falls back before writing a new thread", async () => {
+    const { session, servers } = contextHarness("872000", { max: 500000 });
+    try {
+      await session.connect();
+      expect(session.openOptionsPatch).toMatchObject({ context_window: "default" });
+      await session.startTurn("hello");
+      expect(hasRequest(servers[0]!, "thread/start")).toBe(true);
+      expect(requestConfig(servers[0]!, "thread/start") ?? {}).not.toHaveProperty(
+        "model_context_window",
+      );
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("switching an idle agent to an uncatalogued smaller model uses Default", async () => {
+    const { session, servers } = contextHarness("872000");
+    try {
+      await session.connect();
+      await session.setModel("gpt-6-astra");
+      expect(session.openOptionsPatch).toMatchObject({ context_window: "default" });
+      expect(session.controls.some((control) => control.key === "context_window")).toBe(false);
+      await session.startTurn("hello");
+      expect(hasRequest(servers[0]!, "thread/start")).toBe(true);
+      expect(requestConfig(servers[0]!, "thread/start") ?? {}).not.toHaveProperty(
+        "model_context_window",
+      );
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("a resumed nondefault window survives a transient catalog error and retries on selection", async () => {
+    const server = createFakeCodexAppServer({
+      "model/list": () => ({ data: TEST_SPEED_MODELS }),
+    });
+    const loadContextModels = vi
+      .fn(async () => CONTEXT_MODELS)
+      .mockRejectedValueOnce(new Error("catalog temporarily unavailable"));
+    const session = new CodexAppServerAgentSession(
+      createConfig({ providerOptions: { context_window: "500000" } }),
+      {
+        provider: "codex",
+        sessionId: "thread-1",
+        metadata: { contextWindow: { appliedValue: "500000" } },
+      },
+      createTestLogger(),
+      async () => server.child,
+      { loadContextModels },
+    );
+    try {
+      await session.connect();
+      expect(session.describePersistence()?.metadata?.contextWindow).toMatchObject({
+        appliedValue: "500000",
+      });
+      expect(loadContextModels).toHaveBeenCalledTimes(1);
+      await session.applyOptions({ context_window: "500000" });
+      expect(loadContextModels).toHaveBeenCalledTimes(2);
+      expect(requestConfig(server, "thread/resume")).toMatchObject({
+        model_context_window: 500000,
+      });
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("offers validated presets and injects window plus 90% threshold only into this thread", async () => {
+    const { session, servers } = contextHarness("300000");
+    try {
+      await session.connect();
+      expect(contextFeature(session)).toMatchObject({
+        value: "300000",
+        options: [{ id: "default" }, { id: "300000" }, { id: "500000" }, { id: "872000" }],
+      });
+      await session.startTurn("hello");
+      expect(requestConfig(servers[0]!, "thread/start")).toMatchObject({
+        model_context_window: 300000,
+        model_auto_compact_token_limit: 270000,
+      });
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("rejects unknown windows instead of accepting a silent native clamp", async () => {
+    const { session } = contextHarness();
+    try {
+      await session.connect();
+      await expect(session.applyOptions({ context_window: "999999" })).rejects.toThrow(/context/i);
+      expect(contextFeature(session)).toMatchObject({ value: "default" });
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("defers until turn completion and resumes the same thread without another finish", async () => {
+    const { session, servers, spawns } = contextHarness("300000");
+    const events: string[] = [];
+    const stop = session.subscribe((e) => events.push(e.type));
+    try {
+      await session.connect();
+      await session.startTurn("hello");
+      await session.applyOptions({ context_window: "500000" });
+      expect(spawns()).toBe(1);
+      expect(contextFeature(session)).toMatchObject({
+        value: "500000",
+        status: { phase: "pending", appliedValue: "300000" },
+      });
+      servers[0]!.completeTurn();
+      await expect.poll(spawns).toBe(2);
+      await expect
+        .poll(() => requestConfig(servers[1]!, "thread/resume"))
+        .toMatchObject({ model_context_window: 500000, model_auto_compact_token_limit: 450000 });
+      expect(session.id).toBe("thread-1");
+      expect(events.filter((e) => e === "turn_completed")).toHaveLength(1);
+      expect(events).not.toContain("turn_failed");
+    } finally {
+      stop();
+      await session.close();
+    }
+  });
+
+  test("last choice wins and selecting applied cancels a pending switch", async () => {
+    const { session, servers, spawns } = contextHarness("300000");
+    try {
+      await session.connect();
+      await session.startTurn("hello");
+      await session.applyOptions({ context_window: "872000" });
+      await session.applyOptions({ context_window: "300000" });
+      expect(contextFeature(session)).toMatchObject({
+        value: "300000",
+        status: { phase: "applied" },
+      });
+      servers[0]!.completeTurn();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(spawns()).toBe(1);
+    } finally {
+      await session.close();
+    }
+  });
+});
+
+function reportContextUsage(server: FakeCodexAppServer, used: number, window = 828400) {
+  server.child.stdout.write(
+    JSON.stringify({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "thread-1",
+        turnId: "native-turn",
+        tokenUsage: {
+          total: {
+            totalTokens: used,
+            inputTokens: used,
+            cachedInputTokens: 0,
+            outputTokens: 0,
+            reasoningOutputTokens: 0,
+          },
+          last: {
+            totalTokens: used,
+            inputTokens: used,
+            cachedInputTokens: 0,
+            outputTokens: 0,
+            reasoningOutputTokens: 0,
+          },
+          modelContextWindow: window,
+        },
+      },
+    }) + "\n",
+  );
+}
+
+describe("Codex context switching boundaries", () => {
+  test("waits for a native background child after the foreground turn ends", async () => {
+    const { session, servers, spawns } = contextHarness("300000");
+    try {
+      await session.connect();
+      await session.startTurn("hello");
+      servers[0]!.startsSubAgent({
+        callId: "child-call",
+        threadId: "child-thread",
+        agentPath: "root/child",
+      });
+      await session.applyOptions({ context_window: "500000" });
+      servers[0]!.completeTurn();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(spawns()).toBe(1);
+      expect(contextFeature(session)).toMatchObject({ status: { phase: "pending" } });
+      servers[0]!.completeTurn({ threadId: "child-thread" });
+      await expect.poll(spawns).toBe(2);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("serializes the next prompt behind a switch", async () => {
+    const { session, servers } = contextHarness("300000");
+    try {
+      await session.connect();
+      await session.startTurn("first");
+      await session.applyOptions({ context_window: "500000" });
+      const completed = new Promise<void>((resolve) => {
+        const stop = session.subscribe((event) => {
+          if (event.type === "turn_completed") {
+            stop();
+            resolve();
+          }
+        });
+      });
+      servers[0]!.completeTurn();
+      await completed;
+      await session.startTurn("second");
+      expect(servers[0]!.requests().filter((r) => r.method === "turn/start")).toHaveLength(1);
+      expect(servers[1]!.requests().filter((r) => r.method === "turn/start")).toHaveLength(1);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("compacts under the old budget before shrinking and does not fabricate completion", async () => {
+    const { session, servers, spawns } = contextHarness("872000");
+    const events: string[] = [];
+    const stop = session.subscribe((e) => events.push(e.type));
+    try {
+      await session.connect();
+      await session.startTurn("hello");
+      reportContextUsage(servers[0]!, 400000);
+      servers[0]!.completeTurn();
+      await session.applyOptions({ context_window: "300000" });
+      await servers[0]!.waitForRequest("thread/compact/start");
+      expect(spawns()).toBe(1);
+      servers[0]!.startsTurn({ threadId: "thread-1", turnId: "compact-turn" });
+      servers[0]!.startsCompaction({ threadId: "thread-1", itemId: "compact-item" });
+      reportContextUsage(servers[0]!, 20000);
+      servers[0]!.completesCompaction({ threadId: "thread-1", itemId: "compact-item" });
+      servers[0]!.completeTurn();
+      await expect.poll(spawns).toBe(2);
+      expect(events.filter((e) => e === "turn_completed")).toHaveLength(1);
+      expect(requestConfig(servers[1]!, "thread/resume")).toMatchObject({
+        model_context_window: 300000,
+      });
+    } finally {
+      stop();
+      await session.close();
+    }
+  });
+
+  test("a rejected context compaction allows the original budget to continue", async () => {
+    const { session, servers, spawns } = contextHarness("872000", { failCompact: true });
+    const events: string[] = [];
+    const stop = session.subscribe((e) => events.push(e.type));
+    try {
+      await session.startTurn("hello");
+      reportContextUsage(servers[0]!, 400000);
+      servers[0]!.completeTurn();
+      await session.applyOptions({ context_window: "300000" });
+      await expect
+        .poll(() => contextFeature(session))
+        .toMatchObject({ status: { phase: "error", appliedValue: "872000" } });
+      await session.applyOptions({ context_window: "872000" });
+      const next = session.startTurn("continue after refused compaction");
+      // Observe a failing test's eventual cleanup rejection too.
+      void next.catch(() => {});
+      await expect
+        .poll(() => countRequests(servers[0]!, "turn/start"), {
+          timeout: 1000,
+        })
+        .toBe(2);
+      await next;
+      expect(spawns()).toBe(1);
+      expect(events.filter((e) => e === "turn_completed")).toHaveLength(1);
+    } finally {
+      stop();
+      await session.close();
+    }
+  });
+
+  test("a timed out accepted compaction replaces the old writer before continuing", async () => {
+    const { session, servers, spawns } = contextHarness("872000");
+    const events: string[] = [];
+    const stop = session.subscribe((e) => events.push(e.type));
+    try {
+      await session.startTurn("hello");
+      reportContextUsage(servers[0]!, 400000);
+      servers[0]!.completeTurn();
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      await session.applyOptions({ context_window: "300000" });
+      await vi.advanceTimersByTimeAsync(120000);
+      vi.useRealTimers();
+      await expect
+        .poll(() => contextFeature(session))
+        .toMatchObject({ status: { phase: "error", appliedValue: "872000" } });
+      expect(hasRequest(servers[0]!, "thread/compact/start")).toBe(true);
+      await session.applyOptions({ context_window: "872000" });
+      await session.startTurn("continue on the recovered thread");
+      expect(countRequests(servers[0]!, "turn/start")).toBe(1);
+      expect(countRequests(servers[1]!, "turn/start")).toBe(1);
+      expect(requestConfig(servers[1]!, "thread/resume")).toMatchObject({
+        model_context_window: 872000,
+      });
+      expect(spawns()).toBe(2);
+      expect(events.filter((e) => e === "turn_completed")).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+      stop();
+      await session.close();
+    }
+  });
+
+  test("a compaction stream failure cannot reopen the thread while its writer still lives", async () => {
+    const { session, servers, spawns } = contextHarness("872000");
+    const first = servers[0]!;
+    const kill = vi.fn(() => true);
+    first.child.kill = kill;
+    try {
+      await session.startTurn("hello");
+      reportContextUsage(first, 400000);
+      first.completeTurn();
+      await session.applyOptions({ context_window: "300000" });
+      await first.waitForRequest("thread/compact/start");
+      first.child.emit("error", new Error("stream failed before process exit"));
+      const reconnect = session.connect();
+      void reconnect.catch(() => {});
+      await expect.poll(() => kill.mock.calls.length).toBeGreaterThan(0);
+      expect(spawns()).toBe(1);
+      first.child.emit("exit", null, "SIGTERM");
+      await reconnect;
+      expect(spawns()).toBe(2);
+    } finally {
+      first.child.emit("exit", null, "SIGTERM");
+      await session.close();
+    }
+  });
+
+  test("retains the old window when compaction remains too large", async () => {
+    const { session, servers, spawns } = contextHarness("872000");
+    try {
+      await session.connect();
+      await session.startTurn("hello");
+      reportContextUsage(servers[0]!, 400000);
+      servers[0]!.completeTurn();
+      await session.applyOptions({ context_window: "300000" });
+      await servers[0]!.waitForRequest("thread/compact/start");
+      servers[0]!.startsTurn({ threadId: "thread-1", turnId: "compact-turn" });
+      reportContextUsage(servers[0]!, 350000);
+      servers[0]!.completeTurn();
+      await expect
+        .poll(() => contextFeature(session))
+        .toMatchObject({ status: { phase: "error", appliedValue: "872000" } });
+      expect(spawns()).toBe(1);
+      await session.applyOptions({ context_window: "872000" });
+      await session.startTurn("continue with original budget");
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("removes explicit overrides when returning to Default", async () => {
+    const { session, servers } = contextHarness("300000");
+    try {
+      await session.connect();
+      await session.startTurn("hello");
+      servers[0]!.completeTurn();
+      await session.applyOptions({ context_window: "default" });
+      await expect.poll(() => hasRequest(servers[1]!, "thread/resume")).toBe(true);
+      expect(requestConfig(servers[1]!, "thread/resume") ?? {}).not.toHaveProperty(
+        "model_context_window",
+      );
+      expect(requestConfig(servers[1]!, "thread/resume") ?? {}).not.toHaveProperty(
+        "model_auto_compact_token_limit",
+      );
+    } finally {
+      await session.close();
+    }
+  });
+
+  test("recovers a persisted pending change without applying it before old-budget resume", async () => {
+    const first = contextHarness("300000");
+    await first.session.connect();
+    await first.session.startTurn("hello");
+    first.servers[0]!.startsTurn({ threadId: "thread-1", turnId: "native-turn" });
+    await expect.poll(() => first.session.describePersistence()?.sessionId).toBe("thread-1");
+    await first.session.applyOptions({ context_window: "500000" });
+    const persistence = first.session.describePersistence()!;
+    expect(persistence).toMatchObject({
+      sessionId: "thread-1",
+      metadata: { contextWindow: { appliedValue: "300000" } },
+    });
+    await first.session.close();
+    const servers = [createFakeCodexAppServer(), createFakeCodexAppServer()];
+    let spawns = 0;
+    const session = new CodexAppServerAgentSession(
+      createConfig({ providerOptions: { context_window: "500000" } }),
+      persistence,
+      createTestLogger(),
+      async () => servers[spawns++]!.child,
+      { loadContextModels: async () => CONTEXT_MODELS },
+    );
+    observeContextOptions(session, { context_window: "500000" });
+    try {
+      await session.connect();
+      try {
+        await expect.poll(() => spawns).toBe(2);
+      } catch (error) {
+        throw new Error(
+          JSON.stringify({
+            context: contextFeature(session),
+            persistence,
+            requests: servers.map((server) => server.requests()),
+          }),
+          { cause: error },
+        );
+      }
+      expect(requestConfig(servers[0]!, "thread/resume")).toMatchObject({
+        model_context_window: 300000,
+      });
+      await expect
+        .poll(() => requestConfig(servers[1]!, "thread/resume"))
+        .toMatchObject({ model_context_window: 500000 });
+      expect(
+        servers
+          .flatMap((server) => server.requests())
+          .filter((r) => r.method === "thread/goal/set"),
+      ).toHaveLength(0);
+    } finally {
+      await session.close();
+    }
+  });
+});
+
+test("canceling a prompt queued behind a context switch never dispatches it later", async () => {
+  let terminalActive = true;
+  const { session, servers, spawns } = contextHarness("300000", {
+    terminals: () => ({
+      data: terminalActive ? [{ processId: "owned-shell" }] : [],
+      nextCursor: null,
+    }),
+  });
+  try {
+    await session.connect();
+    await session.startTurn("first");
+    servers[0]!.completeTurn();
+    await session.applyOptions({ context_window: "500000" });
+    const next = session.startTurn("must not run");
+    const rejected = expect(next).rejects.toThrow("Turn was canceled before starting");
+    await session.interrupt();
+    await rejected;
+    terminalActive = false;
+    await expect.poll(spawns, { timeout: 7000 }).toBe(2);
+    expect(servers[1]!.requests().filter((r) => r.method === "turn/start")).toHaveLength(0);
+  } finally {
+    await session.close();
+  }
+}, 12_000);
+
+test("failed context resume restores the same thread with its previous configuration", async () => {
+  const { session, servers, spawns } = contextHarness("300000", { failResume: true });
+  try {
+    await session.connect();
+    await session.startTurn("hello");
+    servers[0]!.completeTurn();
+    await session.applyOptions({ context_window: "500000" });
+    await expect
+      .poll(() => contextFeature(session))
+      .toMatchObject({ value: "500000", status: { phase: "error", appliedValue: "300000" } });
+    expect(spawns()).toBe(3);
+    expect(requestConfig(servers[2]!, "thread/resume")).toMatchObject({
+      model_context_window: 300000,
+    });
+    expect(session.id).toBe("thread-1");
+    await session.applyOptions({ context_window: "300000" });
+    await session.startTurn("continue");
+  } finally {
+    await session.close();
+  }
+});
+
+test("a raised catalog maximum preserves a previously stored concrete window", async () => {
+  const { session } = contextHarness("872000", { max: 1000000 });
+  try {
+    await session.connect();
+    expect(contextFeature(session)).toMatchObject({
+      value: "872000",
+      options: [
+        { id: "default" },
+        { id: "300000" },
+        { id: "500000" },
+        { id: "872000" },
+        { id: "1000000" },
+      ],
+    });
+  } finally {
+    await session.close();
+  }
+});
+
+test("a reported native clamp becomes visible instead of claiming the preset succeeded", async () => {
+  const { session, servers } = contextHarness("500000");
+  try {
+    await session.connect();
+    await session.startTurn("hello");
+    servers[0]!.startsTurn({ threadId: "thread-1", turnId: "native-turn" });
+    reportContextUsage(servers[0]!, 1000, 258400);
+    await expect
+      .poll(() => contextFeature(session))
+      .toMatchObject({
+        value: "500000",
+        status: { phase: "error", observedWindow: 258400 },
+      });
+    servers[0]!.completeTurn();
+  } finally {
+    await session.close();
+  }
+});
+
+test("an active native goal defers the switch until a pause notification", async () => {
+  const goal = { status: "active" };
+  const { session, servers, spawns } = contextHarness("300000", { goal });
+  try {
+    await session.connect();
+    await session.startTurn("goal work");
+    await session.applyOptions({ context_window: "500000" });
+    servers[0]!.completeTurn();
+    await expect
+      .poll(() => contextFeature(session))
+      .toMatchObject({
+        status: {
+          phase: "pending",
+          message: "Waiting for an active Codex goal to pause or finish",
+        },
+      });
+    expect(spawns()).toBe(1);
+    expect(hasRequest(servers[0]!, "thread/goal/set")).toBe(false);
+    goal.status = "paused";
+    servers[0]!.child.stdout.write(
+      JSON.stringify({ method: "thread/goal/updated", params: { threadId: "thread-1", goal } }) +
+        "\n",
+    );
+    await expect.poll(spawns).toBe(2);
+    expect(hasRequest(servers[1]!, "thread/goal/set")).toBe(false);
+  } finally {
+    await session.close();
+  }
+});
+
+test("context switch retains native background terminals until their own completion", async () => {
+  let live = true;
+  const { session, servers, spawns } = contextHarness("300000", {
+    terminals: () => ({
+      data: live ? [{ processId: "owned-shell", command: "fixture background work" }] : [],
+      nextCursor: null,
+    }),
+  });
+  try {
+    await session.startTurn("start background work");
+    servers[0]!.completeTurn();
+    await session.applyOptions({ context_window: "500000" });
+    await expect
+      .poll(() => contextFeature(session))
+      .toMatchObject({
+        status: {
+          phase: "pending",
+          message: "Waiting for Codex background terminals to finish",
+          appliedValue: "300000",
+        },
+      });
+    expect(spawns()).toBe(1);
+    expect(hasRequest(servers[0]!, "thread/backgroundTerminals/terminate")).toBe(false);
+    live = false;
+    await expect.poll(spawns, { timeout: 7000 }).toBe(2);
+    expect(requestConfig(servers[1]!, "thread/resume")).toMatchObject({
+      model_context_window: 500000,
+    });
+  } finally {
+    await session.close();
+  }
+});
+
+test("a queued prompt waits for a background terminal and starts on the new context", async () => {
+  let live = true;
+  const { session, servers, spawns } = contextHarness("300000", {
+    terminals: () => ({
+      data: live ? [{ processId: "owned-shell", command: "background fixture" }] : [],
+      nextCursor: null,
+    }),
+  });
+  try {
+    await session.startTurn("start a terminal");
+    servers[0]!.completeTurn();
+    await session.applyOptions({ context_window: "500000" });
+    await expect
+      .poll(() => contextFeature(session))
+      .toMatchObject({
+        status: { message: "Waiting for Codex background terminals to finish" },
+      });
+    const prompt = session.startTurn("second prompt");
+    void prompt.catch(() => undefined);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(spawns()).toBe(1);
+    live = false;
+    await prompt;
+    servers[1]!.completeTurn();
+    expect(spawns()).toBe(2);
+  } finally {
+    await session.close();
+  }
+}, 12_000);
+
+test("context switch retains the process when the native terminal probe is unsupported", async () => {
+  const { session, servers, spawns } = contextHarness("300000", {
+    terminals: () => ({ __jsonRpcError: { code: -32601, message: "unsupported terminal query" } }),
+  });
+  try {
+    await session.startTurn("keep this runtime");
+    servers[0]!.completeTurn();
+    await session.applyOptions({ context_window: "500000" });
+    await expect
+      .poll(() => contextFeature(session))
+      .toMatchObject({ status: { phase: "error", appliedValue: "300000" } });
+    expect(spawns()).toBe(1);
+    await session.applyOptions({ context_window: "300000" });
+    await session.startTurn("continue at the old window");
+    expect(countRequests(servers[0]!, "turn/start")).toBe(2);
+  } finally {
+    await session.close();
+  }
 });

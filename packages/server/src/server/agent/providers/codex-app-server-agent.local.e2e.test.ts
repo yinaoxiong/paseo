@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { createServer } from "node:http";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 
 import { AgentManager } from "../agent-manager.js";
@@ -11,7 +11,9 @@ import { TestAgentStorage as AgentStorage } from "../../test-utils/agent-storage
 
 import { CodexAppServerAgentClient } from "./codex-app-server-agent.js";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
-import type { AgentStreamEvent } from "../agent-sdk-types.js";
+import { featuresFromControls } from "@getpaseo/protocol/option-controls";
+import { applyProviderOptionsPatch } from "../option-controls.js";
+import type { AgentSession, AgentStreamEvent } from "../agent-sdk-types.js";
 
 function isCodexInstalled(): boolean {
   try {
@@ -715,3 +717,106 @@ describe("Codex app-server provider (local e2e)", () => {
     30_000,
   );
 });
+
+// AgentSession now separates controls from accepted values. This test consumer follows
+// the public applyOptions contract, then uses the official legacy projection unchanged.
+// Native requests/status checks below independently verify what the provider actually ran.
+const nativeContextOptions = new WeakMap<AgentSession, Record<string, unknown>>();
+function observeNativeContextOptions(session: AgentSession, initial: Record<string, unknown>) {
+  nativeContextOptions.set(session, initial);
+  const apply = session.applyOptions!.bind(session);
+  session.applyOptions = async (patch) => {
+    const ended = await apply(patch);
+    nativeContextOptions.set(
+      session,
+      applyProviderOptionsPatch({
+        options: nativeContextOptions.get(session),
+        patch: { ...patch, ...ended },
+      }),
+    );
+    return ended;
+  };
+}
+function nativeContextFeature(session: AgentSession) {
+  const options = nativeContextOptions.get(session);
+  if (!options) throw new Error("Missing context test consumer");
+  return featuresFromControls({ controls: session.controls, options }).find(
+    (f) => f.id === "context_window",
+  );
+}
+
+test.runIf(isCodexInstalled())(
+  "native context presets resume one thread without changing another agent or config",
+  async () => {
+    const cwd = mkdtempSync(path.join(os.tmpdir(), "codex-context-cwd-"));
+    const codexHome = mkdtempSync(path.join(os.tmpdir(), "codex-context-home-"));
+    const mock = await startMockResponsesServer([assistantMessageSse("saved")]);
+    const sessions: Awaited<ReturnType<CodexAppServerAgentClient["createSession"]>>[] = [];
+    try {
+      // Bundled metadata is a deterministic fixture here, not the production capability source.
+      const catalog = JSON.parse(
+        execFileSync("codex", ["debug", "models", "--bundled"], { encoding: "utf8" }),
+      );
+      const model = catalog.models.find(
+        (m: { max_context_window?: number }) =>
+          m.max_context_window && m.max_context_window >= 872000,
+      );
+      expect(model).toBeDefined();
+      const catalogFile = path.join(codexHome, "models.json");
+      writeFileSync(catalogFile, JSON.stringify({ models: [model] }));
+      writeMockCodexConfig(codexHome, mock.url);
+      const configFile = path.join(codexHome, "config.toml");
+      const config =
+        `model_catalog_json = ${JSON.stringify(catalogFile)}\n` + readFileSync(configFile, "utf8");
+      writeFileSync(configFile, config);
+      const client = new CodexAppServerAgentClient(createTestLogger());
+      const env = {
+        ...process.env,
+        CODEX_HOME: codexHome,
+        OPENAI_API_KEY: "",
+        CODEX_API_KEY: "",
+      } as Record<string, string>;
+      for (const context_window of ["300000", "500000"]) {
+        const session = await client.createSession(
+          {
+            provider: "codex",
+            cwd,
+            model: model.slug,
+            modeId: "read-only",
+            providerOptions: { context_window },
+          },
+          { env },
+        );
+        observeNativeContextOptions(session, { context_window });
+        sessions.push(session);
+        await session.run("save this thread");
+        expect(nativeContextFeature(session)).toMatchObject({
+          value: context_window,
+          status: { phase: "applied", observedWindow: Number(context_window) * 0.95 },
+        });
+      }
+      const first = sessions[0]!;
+      const threadId = first.id;
+      await first.applyOptions!({ context_window: "872000" });
+      await first.run("continue with the new budget");
+      expect(first.id).toBe(threadId);
+      expect(nativeContextFeature(first)).toMatchObject({
+        value: "872000",
+        status: { phase: "applied", observedWindow: 828400 },
+      });
+      await sessions[1]!.run("keep the other budget");
+      expect(nativeContextFeature(sessions[1]!)).toMatchObject({
+        value: "500000",
+        status: { phase: "applied", observedWindow: 475000 },
+      });
+      expect(readFileSync(configFile, "utf8")).toBe(config);
+      expect(mock.requestBodies.length).toBe(4);
+    } finally {
+      await Promise.all(sessions.map((s) => s.close()));
+      await mock.close();
+      rmSync(cwd, { recursive: true, force: true });
+      rmSync(codexHome, { recursive: true, force: true });
+    }
+  },
+  60000,
+);

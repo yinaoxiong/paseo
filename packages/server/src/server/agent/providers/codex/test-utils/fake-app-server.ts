@@ -160,10 +160,13 @@ export interface FakeCodexAppServer {
     serverName: string;
     message: string;
     requestedSchema: Record<string, unknown>;
-    _meta?: Record<string, unknown>;
-  }): void;
-  waitForMcpElicitationDecision(): Promise<unknown>;
-  resolvesMcpElicitation(): void;
+    mode?: string;
+    url?: string | null;
+    elicitationId?: string | null;
+    _meta?: unknown;
+  }): number;
+  waitForMcpElicitationDecision(serverRequestId?: number): Promise<unknown>;
+  resolvesMcpElicitation(serverRequestId?: number): void;
 }
 
 export function createCodexAppServerChildProcess(): CodexAppServerChildProcess {
@@ -213,7 +216,20 @@ export function createFakeCodexAppServer(
       ],
     }),
     "skills/list": () => ({ data: [] }),
-    "thread/start": () => ({ thread: { id: "thread-1" } }),
+    "thread/start": (params) => {
+      const input = toJsonObject(params);
+      if (input.ephemeral !== true) return { thread: { id: "thread-1" } };
+      return {
+        thread: { id: "ephemeral-thread" },
+        model: input.model ?? "gpt-5.4",
+        modelProvider: "openai",
+        serviceTier: null,
+        cwd: input.cwd ?? "/workspace/project",
+        approvalPolicy: input.approvalPolicy ?? "on-request",
+        approvalsReviewer: input.approvalsReviewer ?? null,
+        sandbox: { type: "workspaceWrite", networkAccess: false },
+      };
+    },
     "thread/loaded/list": () => ({ data: [] }),
     "thread/backgroundTerminals/list": () => ({ data: [], nextCursor: null }),
     "thread/resume": () => ({}),
@@ -807,25 +823,26 @@ export function createFakeCodexAppServer(
           },
         })}\n`,
       );
+      return requestId;
     },
-    async waitForMcpElicitationDecision() {
-      if (mcpElicitationRequestId === undefined) {
+    async waitForMcpElicitationDecision(serverRequestId) {
+      const requestId = serverRequestId ?? mcpElicitationRequestId;
+      if (requestId === undefined) {
         throw new Error("No pending fake Codex app-server MCP elicitation");
       }
       const message = await waitForMessage(
         (candidate) =>
-          candidate.id === mcpElicitationRequestId &&
-          !("method" in candidate) &&
-          "result" in candidate,
+          candidate.id === requestId && !("method" in candidate) && "result" in candidate,
         "MCP elicitation response",
       );
       return message.result;
     },
-    resolvesMcpElicitation() {
-      if (mcpElicitationRequestId === undefined) {
+    resolvesMcpElicitation(serverRequestId) {
+      const requestId = serverRequestId ?? mcpElicitationRequestId;
+      if (requestId === undefined) {
         throw new Error("No pending fake Codex app-server MCP elicitation");
       }
-      writeNotification("serverRequest/resolved", { requestId: mcpElicitationRequestId });
+      writeNotification("serverRequest/resolved", { requestId });
     },
   };
 }

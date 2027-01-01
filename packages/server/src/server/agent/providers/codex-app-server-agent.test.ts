@@ -2851,20 +2851,28 @@ describe("Codex app-server provider", () => {
   });
 
   test.each(["thread/start", "thread/resume"] as const)(
-    "%s appends plugin instructions to the developer instructions configured in Codex",
+    "%s preserves configured developer instructions and workspace-write roots",
     async (method) => {
+      const writableRoots = ["/var/cache/npm", "/tmp/build-cache"];
       const appServer = createFakeCodexAppServer({
-        "config/read": () => ({ config: { developer_instructions: "Configured role" } }),
+        "config/read": () => ({
+          config: {
+            developer_instructions: "Configured role",
+            sandbox_workspace_write: { writable_roots: writableRoots },
+          },
+        }),
       });
       const provider = createProviderWithFakeAppServer(appServer);
-      const config = { pluginAppendSystemPrompt: ["Plugin instructions"] };
+      const config = { modeId: "auto", pluginAppendSystemPrompt: ["Plugin instructions"] };
       const session =
         method === "thread/start"
           ? await provider.createSession(createConfig(config))
           : await provider.resumeSession({ sessionId: "saved-thread" }, config);
       try {
         await session.startTurn("hello");
-        await appServer.waitForTurnStart();
+        await expect(appServer.waitForTurnStart()).resolves.toMatchObject({
+          sandboxPolicy: { type: "workspaceWrite", writableRoots },
+        });
         expect(
           appServer.requests().find((request) => request.method === method)?.params,
         ).toMatchObject({ developerInstructions: "Configured role\n\nPlugin instructions" });
@@ -5623,6 +5631,61 @@ describe("Codex app-server provider", () => {
     await new Promise<void>((resolve) => setImmediate(resolve));
     await session.close();
   });
+
+  test.each([true, false])(
+    "binds a custom provider at app-server startup without changing stock launches (%s)",
+    async (custom) => {
+      const appServer = createFakeCodexAppServer({
+        "thread/unarchive": () => ({ thread: { id: "native-thread-id" } }),
+      });
+      const launched: string[][] = [];
+      const provider = new CodexAppServerAgentClient(
+        createTestLogger(),
+        {
+          env: { OPENAI_BASE_URL: "http://127.0.0.1:32123/v1", OPENAI_API_KEY: "fixture-only" },
+        },
+        {
+          ...(custom
+            ? { providerInstance: { id: "ollama", label: 'Owned "provider"', extends: "codex" } }
+            : {}),
+          appServerProcess: {
+            resolvePrefix: async () => ({
+              command: "codex",
+              args: ["--profile", "preserved-profile"],
+            }),
+            spawn: ({ args }) => {
+              launched.push(args);
+              return appServer.child;
+            },
+          },
+        },
+      );
+      await provider.unarchiveNativeSession({
+        provider: "codex",
+        sessionId: "persisted-thread-id",
+        nativeHandle: "native-thread-id",
+      });
+      expect(launched).toEqual([
+        [
+          "--profile",
+          "preserved-profile",
+          "app-server",
+          ...(custom
+            ? [
+                "-c",
+                'model_provider="paseo:ollama"',
+                "-c",
+                'model_providers={ "paseo:ollama" = { "name" = ' +
+                  JSON.stringify('Owned "provider"') +
+                  ', "base_url" = "http://127.0.0.1:32123/v1", "wire_api" = "responses", "env_key" = "OPENAI_API_KEY", "requires_openai_auth" = false } }',
+              ]
+            : []),
+        ],
+      ]);
+      expect(launched.flat()).not.toContain("fixture-only");
+      appServer.assertNoErrors();
+    },
+  );
 
   test("configures Codex app-server to use a custom provider base URL", async () => {
     const capturedRequests = await runCustomCodexProviderTurn(
@@ -11512,9 +11575,11 @@ describe("Codex importable sessions", () => {
         cursor?: string;
         cwd?: string;
         sortKey?: string;
+        archived?: boolean;
       };
       const recencyKey = params.sortKey === "updated_at" ? "updatedAt" : "createdAt";
       const matching = threads
+        .filter((thread) => Boolean(thread.archived) === Boolean(params.archived))
         .filter((thread) => !params.cwd || thread.cwd === params.cwd)
         .sort((a, b) => Number(b[recencyKey]) - Number(a[recencyKey]));
       const offset = Number(params.cursor ?? 0);
@@ -11541,6 +11606,176 @@ describe("Codex importable sessions", () => {
       updatedAt: count - index,
     }));
   }
+
+  test("discovers archived native threads without restoring or hydrating them", async () => {
+    const archivedThread = {
+      id: "archived-thread",
+      cwd: "/workspace/project-a",
+      name: "Archived conversation",
+      preview: "Earlier work",
+      updatedAt: 2000,
+    };
+    const appServer = createFakeCodexAppServer({
+      "thread/list": (input) => {
+        const { archived } = (input ?? {}) as { archived?: boolean };
+        return { data: archived ? [archivedThread] : [], nextCursor: null };
+      },
+    });
+    const provider = createProviderWithFakeAppServer(appServer);
+
+    const sessions = await provider.listImportableSessions({ cwd: "/workspace/project-a" });
+
+    expect(sessions).toEqual([
+      {
+        providerHandleId: "archived-thread",
+        cwd: "/workspace/project-a",
+        title: "Archived conversation",
+        firstPromptPreview: "Earlier work",
+        lastPromptPreview: "Earlier work",
+        lastActivityAt: new Date(2_000_000),
+      },
+    ]);
+    expect(appServer.requests().map((request) => request.method)).toEqual([
+      "initialize",
+      "initialized",
+      "thread/list",
+      "thread/list",
+    ]);
+    appServer.assertNoErrors();
+  });
+
+  test("merges archive states by last activity before applying the result limit", async () => {
+    const threads = [
+      { id: "active-old", cwd: "/workspace/project-a", updatedAt: 1000 },
+      { id: "archived-new", cwd: "/workspace/project-a", updatedAt: 4000, archived: true },
+      { id: "active-new", cwd: "/workspace/project-a", updatedAt: 3000 },
+      { id: "archived-old", cwd: "/workspace/project-a", updatedAt: 2000, archived: true },
+    ];
+    const appServer = createFakeCodexAppServer({ "thread/list": cappedThreadListHandler(threads) });
+    const provider = createProviderWithFakeAppServer(appServer);
+
+    const sessions = await provider.listImportableSessions({ limit: 2 });
+
+    expect(sessions.map((session) => session.providerHandleId)).toEqual([
+      "archived-new",
+      "active-new",
+    ]);
+    appServer.assertNoErrors();
+  });
+
+  test("keeps matching threads when an older Codex ignores the workspace filter", async () => {
+    const matching = { id: "workspace-thread", cwd: "/workspace/project-a", updatedAt: 1 };
+    const unrelated = Array.from({ length: 50 }, (_, index) => ({
+      id: "other-" + index,
+      cwd: "/workspace/project-b",
+      updatedAt: index + 2,
+    }));
+    const appServer = createFakeCodexAppServer({
+      "thread/list": (input) => {
+        const { archived } = input as { archived: boolean };
+        return { data: archived ? unrelated : [matching], nextCursor: null };
+      },
+    });
+    const provider = createProviderWithFakeAppServer(appServer);
+    const sessions = await provider.listImportableSessions({ cwd: matching.cwd });
+    expect(sessions.map((session) => session.providerHandleId)).toEqual([matching.id]);
+    appServer.assertNoErrors();
+  });
+
+  test("pages active and archived windows independently and caps the merged scan", async () => {
+    const threads = threadsUsedInReverseCreationOrder(550).map((thread, index) =>
+      Object.assign(thread, { archived: index % 2 === 0 }),
+    );
+    const requestedPages: Array<{ archived: boolean; cursor?: string }> = [];
+    const handler = cappedThreadListHandler(threads);
+    const appServer = createFakeCodexAppServer({
+      "thread/list": (input) => {
+        const params = input as { archived: boolean; cursor?: string; limit: number };
+        requestedPages.push({ archived: params.archived, cursor: params.cursor });
+        const prefix = params.archived ? "archived-" : "active-";
+        if (params.cursor && !params.cursor.startsWith(prefix)) {
+          return {
+            __jsonRpcError: { code: -32602, message: "cursor belongs to another archive state" },
+          };
+        }
+        const response = handler({
+          ...params,
+          cursor: params.cursor?.slice(prefix.length),
+        });
+        return {
+          ...response,
+          nextCursor: response.nextCursor ? prefix + response.nextCursor : null,
+        };
+      },
+    });
+    const provider = createProviderWithFakeAppServer(appServer);
+
+    const sessions = await provider.listImportableSessions({ limit: 500, scanLimit: 700 });
+
+    expect(sessions.map((session) => session.providerHandleId)).toEqual(
+      threads.slice(0, 500).map((thread) => thread.id),
+    );
+    expect(requestedPages.filter((page) => page.archived)).toEqual([
+      { archived: true, cursor: undefined },
+      { archived: true, cursor: "archived-100" },
+      { archived: true, cursor: "archived-200" },
+    ]);
+    expect(requestedPages.filter((page) => !page.archived)).toEqual([
+      { archived: false, cursor: undefined },
+      { archived: false, cursor: "active-100" },
+      { archived: false, cursor: "active-200" },
+    ]);
+    appServer.assertNoErrors();
+  });
+
+  test("keeps the newest metadata once when a thread changes archive state during discovery", async () => {
+    const appServer = createFakeCodexAppServer({
+      "thread/list": (input) => {
+        const { archived } = input as { archived: boolean };
+        return {
+          data: [
+            {
+              id: "moving-thread",
+              cwd: "/workspace/project-a",
+              name: archived ? "New title" : "Old title",
+              updatedAt: archived ? 3000 : 1000,
+            },
+          ],
+          nextCursor: null,
+        };
+      },
+    });
+    const provider = createProviderWithFakeAppServer(appServer);
+
+    const sessions = await provider.listImportableSessions();
+
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]).toEqual(
+      expect.objectContaining({
+        providerHandleId: "moving-thread",
+        title: "New title",
+        lastActivityAt: new Date(3_000_000),
+      }),
+    );
+    appServer.assertNoErrors();
+  });
+
+  test("surfaces archived listing failures and releases the discovery process", async () => {
+    const appServer = createFakeCodexAppServer({
+      "thread/list": (input) => {
+        const { archived } = input as { archived: boolean };
+        return archived
+          ? Promise.reject(new Error("archived listing failed"))
+          : { data: [], nextCursor: null };
+      },
+    });
+    const kill = vi.spyOn(appServer.child, "kill");
+    const provider = createProviderWithFakeAppServer(appServer);
+
+    await expect(provider.listImportableSessions()).rejects.toThrow("archived listing failed");
+    expect(kill).toHaveBeenCalledTimes(1);
+    appServer.assertNoErrors();
+  });
 
   test("fills the requested window across the pages Codex caps at 100 rows", async () => {
     const threads = threadsUsedInReverseCreationOrder(250);
@@ -11638,13 +11873,21 @@ describe("Codex importable sessions", () => {
   // list returns every provider, and a list returns only those providers.
   function providerFilteringThreadListHandler(threads: Array<Record<string, unknown>>) {
     return (input: unknown) => {
-      const { modelProviders } = (input ?? {}) as { modelProviders?: string[] };
+      const { modelProviders, archived } = (input ?? {}) as {
+        modelProviders?: string[];
+        archived?: boolean;
+      };
       const included = (thread: Record<string, unknown>) => {
         if (modelProviders === undefined) return thread.modelProvider === "openai";
         if (modelProviders.length === 0) return true;
         return modelProviders.includes(String(thread.modelProvider));
       };
-      return { data: threads.filter(included), nextCursor: null };
+      return {
+        data: threads
+          .filter((thread) => Boolean(thread.archived) === Boolean(archived))
+          .filter(included),
+        nextCursor: null,
+      };
     };
   }
 
@@ -11663,6 +11906,20 @@ describe("Codex importable sessions", () => {
       modelProvider: "paseo-my-codex",
       updatedAt: 4,
     },
+    {
+      id: "stock-archived",
+      cwd: "/workspace/project-a",
+      modelProvider: "openai",
+      updatedAt: 4,
+      archived: true,
+    },
+    {
+      id: "custom-archived",
+      cwd: "/workspace/project-a",
+      modelProvider: "my-codex",
+      updatedAt: 5,
+      archived: true,
+    },
   ];
 
   test("a custom Codex provider lists its old and namespaced threads without other providers", async () => {
@@ -11679,8 +11936,9 @@ describe("Codex importable sessions", () => {
     const sessions = await provider.listImportableSessions({ cwd: "/workspace/project-a" });
 
     expect(sessions.map((session) => session.providerHandleId)).toEqual([
-      "custom-thread",
+      "custom-archived",
       "new-custom-thread",
+      "custom-thread",
     ]);
     appServer.assertNoErrors();
   });
@@ -11720,7 +11978,10 @@ describe("Codex importable sessions", () => {
 
     const sessions = await provider.listImportableSessions({ cwd: "/workspace/project-a" });
 
-    expect(sessions.map((session) => session.providerHandleId)).toEqual(["stock-thread"]);
+    expect(sessions.map((session) => session.providerHandleId)).toEqual([
+      "stock-archived",
+      "stock-thread",
+    ]);
     appServer.assertNoErrors();
   });
 
@@ -11773,7 +12034,7 @@ describe("Codex importable sessions", () => {
       "thread-a2",
     ]);
     expect(sessions.every((session) => session.cwd === "/workspace/project-a")).toBe(true);
-    expect(sessions[0]).toEqual(
+    expect(sessions[1]).toEqual(
       expect.objectContaining({
         providerHandleId: "thread-a1",
         title: "Named first A session",
@@ -11795,7 +12056,11 @@ describe("Codex importable sessions", () => {
       },
       {
         method: "thread/list",
-        params: { limit: 50, sortKey: "updated_at", cwd: "/workspace/project-a" },
+        params: { limit: 50, archived: false, sortKey: "updated_at", cwd: "/workspace/project-a" },
+      },
+      {
+        method: "thread/list",
+        params: { limit: 50, archived: true, sortKey: "updated_at", cwd: "/workspace/project-a" },
       },
     ]);
   });
@@ -12090,7 +12355,9 @@ test.each([true, false])(
 
 test("Codex runtime safety queries live terminals and retains unsupported app servers", async () => {
   let response: unknown = { data: [], nextCursor: null };
-  const appServer = createFakeCodexAppServer({ "thread/backgroundTerminals/list": () => response });
+  const appServer = createFakeCodexAppServer({
+    "thread/backgroundTerminals/list": () => response,
+  });
   const session = new CodexAppServerAgentSession(
     createConfig(),
     null,
@@ -12101,6 +12368,7 @@ test("Codex runtime safety queries live terminals and retains unsupported app se
     await session.startTurn("hello");
     await appServer.waitForTurnStart();
     expect(await session.canStopRuntime()).toBe(false);
+    appServer.startsTurn({ threadId: "thread-1" });
     appServer.completeTurn({ threadId: "thread-1" });
     await new Promise<void>((resolve) => setImmediate(resolve));
     await expect.poll(() => session.canStopRuntime()).toBe(true);
@@ -12779,5 +13047,68 @@ describe("Codex interrupt recovery", () => {
         params: expect.objectContaining({ threadId: "thread-1" }),
       }),
     );
+  });
+});
+
+describe("Private Codex MCP elicitation", () => {
+  test("accepts explicit null URL and elicitation ID for form approvals", async () => {
+    const appServer = createFakeCodexAppServer();
+    const session = new CodexAppServerAgentSession(
+      createConfig({ cwd: "/workspace/project" }),
+      null,
+      createTestLogger(),
+      async () => appServer.child,
+    );
+
+    try {
+      await session.connect();
+      const permissionRequested = waitForNextPermission(session);
+      appServer.requestMcpElicitation({
+        threadId: "thread-1",
+        turnId: "turn-1",
+        serverName: "browser",
+        message: "Allow the browser to open this page?",
+        url: null,
+        elicitationId: null,
+        requestedSchema: {
+          type: "object",
+          properties: {},
+        },
+      });
+
+      const permission = await permissionRequested;
+      expect(permission.request).toEqual({
+        id: expect.any(String),
+        provider: "codex",
+        name: "CodexMcpElicitation",
+        kind: "tool",
+        title: "MCP approval: browser",
+        description: "Allow the browser to open this page?",
+        input: {
+          mode: "openai/form",
+          requestedSchema: {
+            type: "object",
+            properties: {},
+          },
+          url: null,
+        },
+        metadata: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          serverName: "browser",
+          elicitationId: null,
+        },
+      });
+      await session.respondToPermission(permission.request.id, { behavior: "allow" });
+
+      await expect(appServer.waitForMcpElicitationDecision()).resolves.toEqual({
+        action: "accept",
+        content: {},
+        _meta: null,
+      });
+      appServer.resolvesMcpElicitation();
+    } finally {
+      await session.close();
+    }
   });
 });

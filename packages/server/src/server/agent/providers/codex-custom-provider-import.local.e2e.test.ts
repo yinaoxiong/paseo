@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { createServer, type Server } from "node:http";
 import os from "node:os";
@@ -202,6 +202,74 @@ describe("Codex custom provider import list", () => {
     },
     120_000,
   );
+  test("discovers and imports an archived custom-provider thread with its original history and identity", async () => {
+    const codexHome = mkdtempSync(path.join(os.tmpdir(), "codex-custom-import-home-"));
+    const cwd = mkdtempSync(path.join(os.tmpdir(), "codex-custom-import-cwd-"));
+    cleanups.push(() => rmSync(codexHome, { recursive: true, force: true }));
+    cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+    const { baseUrl, server, requestCount } = await startResponsesEndpoint();
+    cleanups.push(() => closeServer(server));
+
+    const logger = createTestLogger();
+    const customCodex = new CodexAppServerAgentClient(
+      logger,
+      { env: { CODEX_HOME: codexHome, OPENAI_BASE_URL: baseUrl, OPENAI_API_KEY: "test-key" } },
+      { providerInstance: { id: "my-codex", label: "My Codex", extends: "codex" } },
+    );
+    const stockCodex = new CodexAppServerAgentClient(logger, { env: { CODEX_HOME: codexHome } });
+
+    const session = await customCodex.createSession({
+      provider: "codex",
+      cwd,
+      model: "mock-model",
+    });
+    let handle: ReturnType<typeof session.describePersistence>;
+    try {
+      await session.run("hello from the custom provider");
+      handle = session.describePersistence();
+    } finally {
+      await session.close();
+    }
+
+    expect(handle!).not.toBeNull();
+    await customCodex.archiveNativeSession(handle!);
+    const archiveDirectory = path.join(codexHome, "archived_sessions");
+    const archivedFiles = readdirSync(archiveDirectory);
+    expect(archivedFiles).toHaveLength(1);
+
+    const customSessions = await customCodex.listImportableSessions({ cwd });
+    const stockSessions = await stockCodex.listImportableSessions({ cwd });
+
+    expect(customSessions.map((entry) => entry.firstPromptPreview)).toEqual([
+      "hello from the custom provider",
+    ]);
+    expect(stockSessions).toEqual([]);
+    expect(customSessions.map((entry) => entry.providerHandleId)).toEqual([handle!.sessionId]);
+    expect(readdirSync(archiveDirectory)).toEqual(archivedFiles);
+
+    const config = { provider: "codex", cwd, model: "mock-model" };
+    const imported = await customCodex.importSession(
+      { providerHandleId: customSessions[0].providerHandleId, cwd },
+      { config, storedConfig: config },
+    );
+    const requestsBeforeImportedTurn = requestCount();
+    try {
+      expect(imported.persistence.sessionId).toBe(handle!.sessionId);
+      expect(imported.session.describePersistence()?.sessionId).toBe(handle!.sessionId);
+      expect(imported.timeline.map((entry) => entry.item)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ type: "user_message", text: "hello from the custom provider" }),
+          expect.objectContaining({ type: "assistant_message", text: "done" }),
+        ]),
+      );
+      expect(readdirSync(archiveDirectory)).toEqual([]);
+      await imported.session.run("hello again after import");
+      expect(imported.session.describePersistence()?.sessionId).toBe(handle!.sessionId);
+    } finally {
+      await imported.session.close();
+    }
+    expect(requestCount()).toBeGreaterThan(requestsBeforeImportedTurn);
+  }, 120_000);
 });
 
 async function seedNativePlanThread(cwd: string, env: NodeJS.ProcessEnv): Promise<string> {

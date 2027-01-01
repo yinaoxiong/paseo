@@ -1,3 +1,7 @@
+import {
+  CODEX_MCP_PERSIST_ACTIONS,
+  type CodexMcpElicitationPersistOption,
+} from "./codex-mcp-actions.js";
 import { codexUpdateEnv } from "./codex-update-home.js";
 import { readCodexModelPages } from "./codex-model-pages.js";
 import type { ProviderOptions } from "@getpaseo/protocol/agent-types";
@@ -82,6 +86,17 @@ import { codexInstanceHome, resolveCodexHomeDir } from "./codex/home.js";
 import { codexModelProvider, normalizeOpenAICompatibleBaseUrl } from "./codex/model-provider.js";
 import { CodexAsyncQuestions, codexAsyncQuestionToTimeline } from "./codex/async-questions.js";
 import {
+  contextWindowConfig,
+  contextWindowOptions,
+  CodexContextCatalogCache,
+  formatContextWindowTokens,
+  parseCodexContextModels,
+  readPersistedContextWindow,
+  validateContextWindow,
+  type CodexContextModel,
+  type ContextWindowStatus,
+} from "./codex/context-window.js";
+import {
   commandExitMessage,
   fileChangesToPreview,
   mapCodexToolCallEnvelope,
@@ -109,7 +124,7 @@ import {
   probeExecutable,
 } from "../../../executable-resolution/executable-resolution.js";
 import { createPathEquivalenceMatcher, normalizePathForIdentity } from "../../../utils/path.js";
-import { spawnProcess, type SpawnProcessOptions } from "../../../utils/spawn.js";
+import { execCommand, spawnProcess, type SpawnProcessOptions } from "../../../utils/spawn.js";
 import { extractCodexTerminalSessionId, nonEmptyString } from "./tool-call-mapper-utils.js";
 import {
   buildCodexControls,
@@ -184,6 +199,15 @@ function assertChildWithPipes(
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value != null && typeof value === "object" && !Array.isArray(value);
+}
+
+function selectCustomCodexThreadProvider(
+  config: CodexCustomProviderConfig,
+  savedProvider: unknown,
+): string {
+  return typeof savedProvider === "string" && Object.hasOwn(config.model_providers, savedProvider)
+    ? savedProvider
+    : config.model_provider;
 }
 
 function isArchivedCodexThreadResumeError(error: unknown, threadId: string): boolean {
@@ -367,6 +391,7 @@ interface CodexAppServerProcessPort {
 }
 
 interface CodexAppServerAgentDeps {
+  loadContextModels?: (cwd: string, userAgent?: string) => Promise<CodexContextModel[]>;
   appServerProcess?: CodexAppServerProcessPort;
   environment?: Record<string, string>;
   runtimeSettings?: ProviderRuntimeSettings;
@@ -755,17 +780,6 @@ function decodeEscapedChar(next: string): string {
   if (next === "t") return "\t";
   return next;
 }
-
-type CodexMcpElicitationPersistOption = "session" | "always";
-
-const CODEX_MCP_PERSIST_ACTIONS: ReadonlyArray<{
-  option: CodexMcpElicitationPersistOption;
-  id: string;
-  label: string;
-}> = [
-  { option: "session", id: "mcp_persist_session", label: "Allow for this session" },
-  { option: "always", id: "mcp_persist_always", label: "Always allow" },
-];
 
 // Codex offers persistence choices for an MCP approval through `_meta.persist`.
 // Keep only the choices Paseo can label; ignore unknown values.
@@ -1180,7 +1194,7 @@ const CodexModelListResponseSchema = z.object({
 });
 
 /**
- * Read the newest `window.limit` threads Codex knows about.
+ * Read the newest `window.limit` threads in one native archive state.
  *
  * Codex caps every `thread/list` response at 100 rows whatever limit it is
  * given (codex-cli 0.153 and 0.155), so one request only ever sees the newest
@@ -1190,7 +1204,7 @@ const CodexModelListResponseSchema = z.object({
 async function readCodexThreadWindow(
   client: Pick<CodexAppServerClientLike, "request">,
   logger: Logger,
-  window: { limit: number; cwd?: string; modelProviders?: string[] },
+  window: { limit: number; archived: boolean; cwd?: string; modelProviders?: string[] },
 ): Promise<Array<Record<string, unknown>>> {
   // A thread updated while the scan is paging moves under `updated_at` order
   // and can come back on a later page, so identify each one and keep it once.
@@ -1201,6 +1215,7 @@ async function readCodexThreadWindow(
     const response = toObjectRecord(
       await client.request("thread/list", {
         limit: window.limit - threads.size,
+        archived: window.archived,
         // Rank the window by last use. Codex pages by creation time by default,
         // which drops an old conversation that is still being worked in.
         // Older Codex builds ignore the unknown key and keep that order.
@@ -1232,6 +1247,14 @@ async function readCodexThreadWindow(
     cursor = nextCursor;
   }
   return [...threads.values()];
+}
+
+function codexThreadActivitySeconds(thread: Record<string, unknown>): number {
+  return (
+    (typeof thread.updatedAt === "number" ? thread.updatedAt : undefined) ??
+    (typeof thread.createdAt === "number" ? thread.createdAt : undefined) ??
+    0
+  );
 }
 
 function filterCodexThreadsByCwd(
@@ -2848,12 +2871,29 @@ const CodexEventTurnIdFields = {
   turn_id: z.string().optional(),
 };
 
+function readThreadId(value: unknown): string | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  if ("threadId" in value && typeof value.threadId === "string") return value.threadId;
+  if ("thread_id" in value && typeof value.thread_id === "string") return value.thread_id;
+  return undefined;
+}
+
+function codexThreadId(value: unknown): string | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const direct = readThreadId(value);
+  if (direct) return direct;
+  if ("thread" in value && value.thread && typeof value.thread === "object") {
+    if ("id" in value.thread && typeof value.thread.id === "string") return value.thread.id;
+  }
+  return "msg" in value ? readThreadId(value.msg) : undefined;
+}
+
 function getCodexEventThreadId(params: {
   threadId?: string;
   thread_id?: string;
   msg: { threadId?: string; thread_id?: string };
 }): string | null {
-  return params.threadId ?? params.thread_id ?? params.msg.threadId ?? params.msg.thread_id ?? null;
+  return codexThreadId(params) ?? null;
 }
 
 function getCodexEventTurnId(params: {
@@ -4106,6 +4146,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   private client: CodexAppServerClient | null = null;
   private readonly background = new CodexBackgroundInventory((event) => this.emitEvent(event));
   private threadRollbackAvailable = true;
+  private closePromise: Promise<void> | null = null;
   private readonly subscribers = new Set<(event: AgentStreamEvent) => void>();
   private startupEvents: AgentStreamEvent[] | null = null;
   /** How the opened session differs from the options it was given; reported at first subscribe. */
@@ -4116,6 +4157,31 @@ export class CodexAppServerAgentSession implements AgentSession {
   /** Client-tagged prompts of the active turn, in submission order, waiting for their provider echo. */
   private pendingSubmissions: PendingSubmission[] = [];
   private cachedRuntimeInfo: AgentRuntimeInfo | null = null;
+  private contextModels: CodexContextModel[] = [];
+  private contextCatalogLoaded = false;
+  private contextCatalogUserAgent: string | undefined;
+  private contextApplied = "default";
+  private contextNativeDefault: number | undefined;
+  private contextNativeModel: string | undefined;
+  private contextMaintenance = false;
+  private contextRecoveryRequired = false;
+  private contextWriterRetirement: Promise<void> | null = null;
+  private contextTerminalsPending = false;
+  private contextTerminalRetry: ReturnType<typeof setTimeout> | undefined;
+  private contextWaitingStart = false;
+  private contextActiveGoals = new Set<string>();
+  private contextLaunchValue: string | null = null;
+  private contextObservedWindow: number | undefined;
+  private contextUsedTokens: number | undefined;
+  private contextError: string | null = null;
+  private contextSwitchPromise: Promise<void> | null = null;
+  private contextWaiters = new Set<() => void>();
+  private contextCompaction: {
+    completed: boolean;
+    freshUsage: boolean;
+    resolve: () => void;
+    reject: (error: Error) => void;
+  } | null = null;
   /** The tier the options ask for; `serviceTier` is what the current model can honor. */
   private requestedServiceTier: string | null = null;
   private speedModels: CodexModel[] = [];
@@ -4270,6 +4336,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.asyncQuestions = new CodexAsyncQuestions(resumeHandle?.metadata?.asyncQuestions);
     this.codexHome = deps.codexHome ?? resolveCodexHomeDir(process.env);
     this.config.thinkingOptionId = normalizeCodexThinkingOptionId(this.config.thinkingOptionId);
+    this.restoreContextWindow();
     this.requestedServiceTier = readCodexServiceTier(this.providerOptions);
     this.planModeEnabled = this.providerOptions.plan_mode === true;
 
@@ -4287,10 +4354,37 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   get controls(): AgentOptionControl[] {
-    return buildCodexControls({
+    const controls = buildCodexControls({
       serviceTiers: this.offeredServiceTiers(),
       planModeAvailable: this.hasPlanCollaborationMode(),
     });
+    if (this.deps.loadContextModels) {
+      const contextValues = [this.contextRequested(), this.contextApplied];
+      const choices = contextWindowOptions(this.contextModel(), contextValues).map((option) => ({
+        value: option.id,
+        label: option.label,
+      }));
+      for (const value of new Set(contextValues)) {
+        if (value !== "default" && !choices.some((choice) => choice.value === value)) {
+          choices.push({ value, label: formatContextWindowTokens(Number(value)) });
+        }
+      }
+      if (choices.length > 1) {
+        const status = this.contextStatus();
+        controls.push({
+          type: "select",
+          key: "context_window",
+          label: "Context",
+          defaultValue: "default",
+          choices,
+          status,
+          description: status.message,
+          tooltip: status.message,
+          desktopTrigger: "label",
+        });
+      }
+    }
+    return controls;
   }
 
   async connect(): Promise<void> {
@@ -4323,18 +4417,15 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private async establishConnection(): Promise<void> {
+    if (this.contextRecoveryRequired) await this.retireContextWriter();
     if (this.initialResumePurpose === "history") {
       this.stagedHistory = await this.readArchivedHistory();
       this.connectionState = "history-ready";
       return;
     }
+    this.contextActiveGoals.clear();
     const connectAbort = new AbortController();
-    const onStartupAbort = () => connectAbort.abort(this.startupAbort.signal.reason);
-    if (this.startupAbort.signal.aborted) {
-      connectAbort.abort(this.startupAbort.signal.reason);
-    } else {
-      this.startupAbort.signal.addEventListener("abort", onStartupAbort, { once: true });
-    }
+    const startupSignal = AbortSignal.any([this.startupAbort.signal, connectAbort.signal]);
     this.connectAbort = connectAbort;
     let startedConnection: { client: CodexAppServerClient; initialized: unknown };
     try {
@@ -4347,11 +4438,10 @@ export class CodexAppServerAgentSession implements AgentSession {
           }),
         initializeParams: buildCodexAppServerInitializeParams(),
         logger: this.logger,
-        signal: connectAbort.signal,
+        signal: startupSignal,
       });
     } finally {
       if (this.connectAbort === connectAbort) this.connectAbort = null;
-      this.startupAbort.signal.removeEventListener("abort", onStartupAbort);
     }
     const { client, initialized } = startedConnection;
     if (this.closed) {
@@ -4390,6 +4480,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         ).data ?? [];
       if (!this.readImportedSettings) this.normalizeSpeed();
       await this.loadResolvedConfig();
+      await this.initializeContextWindow(userAgent);
       await this.loadCollaborationModes();
       await this.loadSkills();
 
@@ -4407,6 +4498,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       }
       this.connectionState = "connected";
       this.background.changed(this.currentThreadId);
+      queueMicrotask(() => this.scheduleContextSwitch());
     } catch (error) {
       try {
         if (this.client === client) {
@@ -4424,6 +4516,52 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
   }
 
+  private async initializeContextWindow(userAgent: unknown): Promise<void> {
+    this.contextCatalogUserAgent = typeof userAgent === "string" ? userAgent : undefined;
+    await this.refreshContextCatalog();
+    if (this.contextRequested() !== "default" || this.contextApplied !== "default") {
+      await this.applyDefaultModelAndThinking();
+    }
+    if (!this.currentThreadId || (this.contextCatalogLoaded && this.contextModel())) {
+      this.fallbackUnavailableContextWindow();
+    }
+  }
+
+  private async refreshContextCatalog(): Promise<void> {
+    if (!this.deps.loadContextModels) return;
+    try {
+      this.contextModels = await this.deps.loadContextModels(
+        this.config.cwd,
+        this.contextCatalogUserAgent,
+      );
+      this.contextCatalogLoaded = true;
+    } catch {
+      this.contextModels = [];
+      this.contextCatalogLoaded = false;
+      this.logger.debug("Codex context catalog unavailable; a later selection can retry");
+    }
+  }
+
+  private fallbackUnavailableContextWindow(): void {
+    const requested = this.contextRequested();
+    if (
+      contextWindowOptions(this.contextModel(), [requested]).some((value) => value.id === requested)
+    )
+      return;
+    this.providerOptions = { ...this.providerOptions, context_window: "default" };
+    if (!this.currentThreadId) {
+      this.contextApplied = "default";
+      this.openOptionsPatch = { ...this.openOptionsPatch, context_window: "default" };
+    } else {
+      this.emitEvent({
+        type: "options_changed",
+        provider: CODEX_PROVIDER,
+        patch: { context_window: "default" },
+      });
+    }
+    this.contextError = null;
+  }
+
   private async loadResolvedConfig(): Promise<void> {
     if (!this.client) return;
     try {
@@ -4431,6 +4569,11 @@ export class CodexAppServerAgentSession implements AgentSession {
         await this.client.request("config/read", { cwd: this.config.cwd ?? null }),
       );
       const config = toObjectRecord(response?.config);
+      this.contextNativeModel = typeof config?.model === "string" ? config.model : undefined;
+      this.contextNativeDefault =
+        typeof config?.model_context_window === "number" && config.model_context_window > 0
+          ? config.model_context_window
+          : undefined;
       this.resolvedWorkspaceWrite = readSandboxWorkspaceWrite(config?.sandbox_workspace_write);
       this.configuredDeveloperInstructions =
         typeof config?.developer_instructions === "string"
@@ -4519,7 +4662,13 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.connectionState = "disconnected";
     this.background.stop();
     this.runningShellTurnIds.clear();
-    const hasActiveRootTurn = this.activeForegroundTurnId !== null || this.currentTurnId !== null;
+    const maintenance = this.contextMaintenance;
+    // Stream failure can precede process exit. Retain the writer debt until
+    // retireContextWriter proves that the old process has exited.
+    if (maintenance) this.contextRecoveryRequired = true;
+    this.contextCompaction?.reject(error);
+    const hasActiveRootTurn =
+      !maintenance && (this.activeForegroundTurnId !== null || this.currentTurnId !== null);
     this.clearPendingPermissions({ preservePlanApprovals: !hasActiveRootTurn });
     if (hasActiveRootTurn) {
       this.settleStreamRetry({ status: "failed", error: error.message });
@@ -4963,11 +5112,7 @@ export class CodexAppServerAgentSession implements AgentSession {
           const savedProvider = toObjectRecord(metadata?.thread)?.modelProvider;
           // Use the thread's provider when it belongs to this custom provider.
           // Keep the explicit selection for other threads so Codex can reject a mismatch.
-          const provider =
-            typeof savedProvider === "string" &&
-            Object.hasOwn(customConfig.model_providers, savedProvider)
-              ? savedProvider
-              : customConfig.model_provider;
+          const provider = selectCustomCodexThreadProvider(customConfig, savedProvider);
           params.modelProvider = provider;
           codexConfig.model_provider = provider;
         }
@@ -5287,11 +5432,14 @@ export class CodexAppServerAgentSession implements AgentSession {
       cancelRequested: false,
     };
     this.pendingForegroundStart = pendingStart;
+    this.contextWaitingStart = true;
 
     this.dismissPendingPlanApprovals("Dismissed by a new prompt");
 
     try {
       await this.pendingNotifications;
+      await this.waitForContextSwitch(() => pendingStart.cancelRequested);
+      this.contextWaitingStart = false;
       await this.connect();
       const client = this.client;
       if (!client) {
@@ -5355,12 +5503,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       if (pendingStart.cancelRequested) {
         throw new AgentTurnStartCanceledError();
       }
-      const turnStartResponse = await client.request(
-        "turn/start",
-        turnStart.params,
-        TURN_START_TIMEOUT_MS,
-      );
-      this.recordAcceptedTurnResponse(turnId, turnStartResponse, previousAutonomousTurnId);
+      await this.submitNativeTurn(client, turnStart.params, turnId, previousAutonomousTurnId);
       return { turnId };
     } catch (error) {
       this.pendingForegroundTurnIdentification?.resolve(null);
@@ -5376,8 +5519,20 @@ export class CodexAppServerAgentSession implements AgentSession {
       if (this.pendingForegroundStart === pendingStart) {
         this.pendingForegroundStart = null;
       }
+      this.contextWaitingStart = false;
       pendingStart.resolve();
+      this.scheduleContextSwitch();
     }
+  }
+
+  private async submitNativeTurn(
+    client: CodexAppServerClient,
+    params: Record<string, unknown>,
+    foregroundId: string,
+    previousAutonomousTurnId: string | null,
+  ): Promise<void> {
+    const response = await client.request("turn/start", params, TURN_START_TIMEOUT_MS);
+    this.recordAcceptedTurnResponse(foregroundId, response, previousAutonomousTurnId);
   }
 
   private recordAcceptedTurnResponse(
@@ -5627,6 +5782,381 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
   }
 
+  private restoreContextWindow(): void {
+    const context = readPersistedContextWindow(this.resumeHandle?.metadata?.contextWindow);
+    this.contextApplied =
+      context?.appliedValue ?? (this.resumeHandle ? "default" : this.contextRequested());
+    this.contextObservedWindow = context?.observedWindow;
+    this.contextUsedTokens = context?.usedTokens;
+  }
+
+  private contextRequested(): string {
+    const value = this.providerOptions.context_window;
+    if (value !== undefined && typeof value !== "string")
+      throw new Error("Codex context_window must be a preset string");
+    return value ?? "default";
+  }
+
+  private contextModel(
+    modelId = this.config.model ?? this.contextNativeModel,
+  ): CodexContextModel | undefined {
+    const model = modelId
+      ? this.speedModels.find((m) => m.id === modelId || m.model === modelId)
+      : this.speedModels.find((m) => m.isDefault);
+    return this.contextModels.find((m) => m.slug === (model?.model ?? model?.id ?? modelId));
+  }
+
+  private contextBusyReason(): string | null {
+    if (
+      this.activeForegroundTurnId ||
+      this.currentTurnId ||
+      (this.pendingForegroundStart && !this.contextWaitingStart)
+    )
+      return "Waiting for the current turn to finish";
+    if (this.contextActiveGoals.size) return "Waiting for an active Codex goal to pause or finish";
+    if (this.contextTerminalsPending) return "Waiting for Codex background terminals to finish";
+    if (
+      [...this.subAgentCallsByCallId.values()].some(
+        (s) => !isTerminalSubAgentStatus(s.toolCall.status),
+      )
+    )
+      return "Waiting for Codex sub-agents to finish";
+    if (
+      this.contextMaintenance ||
+      this.pendingRootCompactionItemIds.size ||
+      this.pendingAnonymousRootCompactions
+    )
+      return "Waiting for context compaction";
+    if ([...this.pendingPermissionHandlers.values()].some((p) => p.kind !== "plan"))
+      return "Waiting for a permission response";
+    return null;
+  }
+
+  private contextStatus(): ContextWindowStatus {
+    let phase: ContextWindowStatus["phase"] = "applied";
+    let message = this.contextObservedWindow
+      ? `Applied. Codex reports ${this.contextObservedWindow.toLocaleString("en-US")} usable tokens.`
+      : "Applied configuration. Usable context will be reported by Codex during the next turn.";
+    if (this.contextError) {
+      phase = "error";
+      message = this.contextError;
+    } else if (this.contextSwitchPromise) {
+      phase = "applying";
+      message = "Applying context window";
+    } else if (this.contextRequested() !== this.contextApplied) {
+      phase = "pending";
+      message = this.contextBusyReason() ?? "Waiting to apply context window";
+    }
+    return {
+      phase,
+      message,
+      appliedValue: this.contextApplied,
+      observedWindow: this.contextObservedWindow,
+    };
+  }
+
+  private publishContextState(wakeWaiters = true): void {
+    this.cachedRuntimeInfo = null;
+    this.emitEvent({
+      type: "controls_changed",
+      provider: CODEX_PROVIDER,
+      runtimeInfo: {
+        provider: CODEX_PROVIDER,
+        sessionId: this.savedCurrentThreadId(),
+        model: this.config.model ?? null,
+        thinkingOptionId: this.config.thinkingOptionId ?? null,
+        modeId: this.currentMode,
+        extra: {
+          contextWindow: this.contextStatus(),
+          ...(this.resolvedCollaborationMode
+            ? { collaborationMode: this.resolvedCollaborationMode.name }
+            : {}),
+        },
+      },
+    });
+    if (wakeWaiters) this.wakeContextWaiters();
+  }
+
+  private wakeContextWaiters(): void {
+    for (const wake of this.contextWaiters) wake();
+    this.contextWaiters.clear();
+  }
+
+  private async waitForContextSwitch(cancelled?: () => boolean): Promise<void> {
+    if (
+      !this.contextSwitchPromise &&
+      this.contextRequested() !== this.contextApplied &&
+      this.connectionState === "disconnected"
+    )
+      await this.connect();
+    if (
+      this.contextRequested() !== "default" &&
+      this.contextRequested() !== this.contextApplied &&
+      !this.contextCatalogLoaded &&
+      !this.contextModel()
+    ) {
+      await this.refreshContextCatalog();
+      if (!this.contextCatalogLoaded)
+        throw new Error(
+          "The Codex model catalog is temporarily unavailable. Retry or choose Default.",
+        );
+    }
+    while (!this.closed) {
+      if (cancelled?.()) throw new Error("Codex turn start was interrupted before reaching Codex");
+      if (this.contextError) throw new Error(this.contextError);
+      if (
+        !this.contextSwitchPromise &&
+        !this.contextMaintenance &&
+        this.contextRequested() === this.contextApplied
+      )
+        return;
+      this.scheduleContextSwitch();
+      await new Promise<void>((resolve) => this.contextWaiters.add(resolve));
+    }
+    throw this.createClosedError();
+  }
+
+  private scheduleContextSwitch(): void {
+    if (
+      this.closed ||
+      this.contextSwitchPromise ||
+      this.contextError ||
+      this.connectionState !== "connected"
+    )
+      return;
+    if (this.contextRequested() === this.contextApplied) {
+      clearTimeout(this.contextTerminalRetry);
+      this.contextTerminalRetry = undefined;
+      this.contextTerminalsPending = false;
+      this.wakeContextWaiters();
+      return;
+    }
+    if (this.contextBusyReason()) {
+      // A waiter checking the busy state hasn't made progress for other waiters.
+      this.publishContextState(false);
+      return;
+    }
+    // Reserve the process before yielding: the next prompt must wait.
+    const attempted = this.contextRequested();
+    if (attempted !== "default" && !this.contextCatalogLoaded && !this.contextModel()) return;
+    this.contextSwitchPromise = Promise.resolve()
+      .then(() => this.applyContextSwitch())
+      .catch((error) => {
+        if (attempted !== this.contextRequested()) return;
+        this.contextError = `Context window was not changed: ${error instanceof Error ? error.message : String(error)}. Select a context window to retry.`;
+      })
+      .finally(() => {
+        this.contextSwitchPromise = null;
+        if (!this.closed) this.publishContextState();
+        this.scheduleContextSwitch();
+      });
+    this.publishContextState();
+  }
+
+  private defaultContextWindow(): number | undefined {
+    const nativeWindow =
+      this.contextNativeDefault ??
+      this.contextModel()?.context_window ??
+      this.contextModel()?.max_context_window ??
+      undefined;
+    const max = this.contextModel()?.max_context_window;
+    return nativeWindow && max ? Math.min(nativeWindow, max) : nativeWindow;
+  }
+
+  private async prepareContextBudget(target: string): Promise<void> {
+    const defaultWindow = this.defaultContextWindow();
+    const targetWindow = target === "default" ? defaultWindow : Number(target);
+    const oldWindow =
+      this.contextApplied === "default" ? defaultWindow : Number(this.contextApplied);
+    const safeLimit = targetWindow ? Math.floor(targetWindow * 0.9) : undefined;
+    if (targetWindow === undefined || oldWindow === undefined || targetWindow < oldWindow) {
+      if (safeLimit === undefined)
+        throw new Error(
+          "The default context budget is unknown; keep the current window until the model catalog is available",
+        );
+      if (this.contextUsedTokens === undefined || this.contextUsedTokens >= safeLimit) {
+        await this.compactBeforeContextSwitch();
+        if (target !== this.contextRequested()) return;
+        if (this.contextUsedTokens === undefined || this.contextUsedTokens >= safeLimit)
+          throw new Error(
+            "Compacted context still exceeds the requested budget; the previous window is retained",
+          );
+      }
+    }
+  }
+
+  private async refreshContextGoals(): Promise<void> {
+    if (!this.goalsEnabled || !this.client || !this.currentThreadId) return;
+    const threads = new Set([this.currentThreadId, ...this.subAgentCallIdByChildThreadId.keys()]);
+    for (const threadId of threads) {
+      const response = z
+        .object({
+          goal: z
+            .object({
+              status: z.enum([
+                "active",
+                "paused",
+                "blocked",
+                "usageLimited",
+                "budgetLimited",
+                "complete",
+              ]),
+            })
+            .nullable(),
+        })
+        .parse(await this.client.request("thread/goal/get", { threadId }));
+      if (response.goal?.status === "active") this.contextActiveGoals.add(threadId);
+      else this.contextActiveGoals.delete(threadId);
+    }
+  }
+
+  private handleContextGoalNotification(method: string, params: unknown): boolean {
+    if (method !== "thread/goal/updated" && method !== "thread/goal/cleared") return false;
+    const parsed = z
+      .object({ threadId: z.string(), goal: z.object({ status: z.string() }).optional() })
+      .safeParse(params);
+    if (!parsed.success) return false;
+    if (parsed.data.goal?.status === "active") this.contextActiveGoals.add(parsed.data.threadId);
+    else this.contextActiveGoals.delete(parsed.data.threadId);
+    this.scheduleContextSwitch();
+    return true;
+  }
+
+  private async applyContextSwitch(): Promise<void> {
+    const target = this.contextRequested();
+    validateContextWindow(target, this.contextModel(), [this.contextRequested()]);
+    if (!this.currentThreadId) {
+      this.contextApplied = target;
+      return;
+    }
+    await this.refreshContextGoals();
+    if (this.contextBusyReason()) return;
+    // Replacing the app-server must honor the same native-writer gate as idle cleanup.
+    // A completed foreground turn can still own live background terminals on loaded threads.
+    if (!(await this.nativeTerminalsAreIdle())) {
+      this.contextTerminalsPending = true;
+      clearTimeout(this.contextTerminalRetry);
+      this.contextTerminalRetry = setTimeout(() => {
+        this.contextTerminalRetry = undefined;
+        this.contextTerminalsPending = false;
+        this.scheduleContextSwitch();
+      }, 5_000);
+      this.contextTerminalRetry.unref();
+      return;
+    }
+    if (this.contextBusyReason()) return;
+    await this.prepareContextBudget(target);
+    if (this.contextBusyReason()) return;
+    if (this.closed) throw this.createClosedError();
+    // A newer selection may have arrived during compaction. Re-evaluate its budget.
+    if (target !== this.contextRequested()) return;
+    const oldValue = this.contextApplied;
+    this.contextLaunchValue = target;
+    try {
+      await this.disposeClient();
+      await this.connect();
+      if (this.closed) throw this.createClosedError();
+      this.contextApplied = target;
+      this.contextObservedWindow = undefined;
+    } catch (error) {
+      this.contextLaunchValue = oldValue;
+      if (!this.closed) {
+        try {
+          await this.disposeClient();
+          await this.connect();
+        } catch {
+          throw new Error(
+            "Both context switch and recovery failed; reopen this agent to recover its saved thread",
+            { cause: error },
+          );
+        }
+      }
+      throw error;
+    } finally {
+      this.contextLaunchValue = null;
+    }
+  }
+
+  private finishContextCompaction(): void {
+    if (
+      this.contextCompaction?.completed &&
+      this.contextCompaction.freshUsage &&
+      !this.currentTurnId
+    )
+      this.contextCompaction.resolve();
+  }
+
+  private async compactBeforeContextSwitch(): Promise<void> {
+    await this.ensureThreadLoaded();
+    const compactingClient = this.client;
+    if (!compactingClient) throw new Error("Codex client disconnected before compaction");
+    this.contextMaintenance = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const done = new Promise<void>((resolve, reject) => {
+      this.contextCompaction = { completed: false, freshUsage: false, resolve, reject };
+      timer = setTimeout(
+        () =>
+          reject(
+            new Error(
+              "Timed out waiting for compaction and fresh usage; the previous window is retained",
+            ),
+          ),
+        120000,
+      );
+    });
+    // Observe rejection even while waiting for the request acknowledgement.
+    void done.catch(() => {});
+    try {
+      this.pendingManualCompactionStarts += 1;
+      try {
+        await compactingClient.request("thread/compact/start", { threadId: this.currentThreadId });
+      } catch (error) {
+        // A transport timeout is ambiguous: retain the barrier until the native turn ends.
+        // An explicit RPC rejection before a turn starts proves there is no work to wait for.
+        if (error instanceof CodexAppServerRpcError && !this.currentTurnId) {
+          this.pendingManualCompactionStarts = Math.max(0, this.pendingManualCompactionStarts - 1);
+          this.contextMaintenance = false;
+        }
+        throw error;
+      }
+      await done;
+      this.contextMaintenance = false;
+    } catch (error) {
+      if (this.contextMaintenance && this.client === compactingClient && !this.closed) {
+        // A lost request or missing completion may leave Codex writing the thread.
+        // Reopen the saved thread only after the old app-server has exited.
+        try {
+          this.contextRecoveryRequired = true;
+          await this.retireContextWriter();
+          await this.connect();
+        } catch (recoveryError) {
+          throw new Error("Could not safely recover the saved thread after context compaction", {
+            cause: recoveryError,
+          });
+        }
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      this.contextCompaction = null;
+    }
+  }
+
+  private retireContextWriter(): Promise<void> {
+    this.contextWriterRetirement ??= this.disposeClient()
+      .then(() => {
+        this.pendingManualCompactionStarts = 0;
+        this.completePendingRootCompactions();
+        this.contextMaintenance = false;
+        this.contextRecoveryRequired = false;
+        return undefined;
+      })
+      .finally(() => {
+        this.contextWriterRetirement = null;
+      });
+    return this.contextWriterRetirement;
+  }
+
   async getRuntimeInfo(): Promise<AgentRuntimeInfo> {
     if (this.cachedRuntimeInfo) return { ...this.cachedRuntimeInfo };
     if (this.connectionState === "disconnected") {
@@ -5641,9 +6171,12 @@ export class CodexAppServerAgentSession implements AgentSession {
       model: this.config.model ?? null,
       thinkingOptionId: normalizeCodexThinkingOptionId(this.config.thinkingOptionId) ?? null,
       modeId: this.currentMode ?? null,
-      extra: this.resolvedCollaborationMode
-        ? { collaborationMode: this.resolvedCollaborationMode.name }
-        : undefined,
+      extra: {
+        ...(this.resolvedCollaborationMode
+          ? { collaborationMode: this.resolvedCollaborationMode.name }
+          : {}),
+        contextWindow: this.contextStatus(),
+      },
     };
     this.cachedRuntimeInfo = info;
     return { ...info };
@@ -5673,10 +6206,31 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   async setModel(modelId: string | null): Promise<void> {
+    if (this.contextSwitchPromise || this.contextRequested() !== this.contextApplied)
+      throw new Error("Apply or cancel the pending context change before changing models");
+    if (this.deps.loadContextModels) {
+      if (this.connectionState === "disconnected") await this.connect();
+      else await this.refreshContextCatalog();
+    }
+    if (this.contextSwitchPromise || this.contextRequested() !== this.contextApplied) {
+      throw new Error("Apply or cancel the pending context change before changing models");
+    }
+    const modelChanged = this.config.model !== (modelId ?? undefined);
     this.config.model = modelId ?? undefined;
+    if (modelChanged) {
+      this.contextObservedWindow = undefined;
+      this.contextError = null;
+    }
+    if (this.contextCatalogLoaded || modelChanged || !this.currentThreadId) {
+      this.fallbackUnavailableContextWindow();
+    }
     this.refreshResolvedCollaborationMode();
     this.cachedRuntimeInfo = null;
     this.dropUnavailableServiceTier();
+    if (modelChanged && this.deps.loadContextModels) {
+      this.publishContextState();
+      this.scheduleContextSwitch();
+    }
   }
 
   /**
@@ -5714,7 +6268,7 @@ export class CodexAppServerAgentSession implements AgentSession {
       provider: "codex",
       patch: options,
       current: this.providerOptions,
-      live: ["service_tier", "plan_mode"],
+      live: ["service_tier", "plan_mode", "context_window"],
     });
     const valid =
       validateProviderOptions(
@@ -5733,13 +6287,32 @@ export class CodexAppServerAgentSession implements AgentSession {
       // The session keeps the catalog's id for the tier, so a later model switch sees what runs.
       accepted = requested && (this.resolveServiceTier(requested) ?? requested);
     }
+    if ("context_window" in options) {
+      await this.validateContextSelection(valid.context_window ?? "default");
+    }
     this.providerOptions = { ...valid, ...(accepted ? { service_tier: accepted } : {}) };
     this.requestedServiceTier = accepted || null;
     if ("plan_mode" in options) this.setPlanMode(options.plan_mode === true);
+    if ("context_window" in options) {
+      this.contextError = null;
+      this.publishContextState();
+      this.scheduleContextSwitch();
+    }
     this.cachedRuntimeInfo = null;
     // The catalog may name the tier differently from the request (`fast` is the Fast tier's id).
     const tier = this.serviceTier;
     return tier !== null && requested !== null && tier !== requested ? { service_tier: tier } : {};
+  }
+
+  private async validateContextSelection(contextWindow: string): Promise<void> {
+    await this.connect();
+    if (contextWindow !== "default" && !this.contextCatalogLoaded)
+      await this.refreshContextCatalog();
+    if (contextWindow === this.contextApplied && !this.contextCatalogLoaded) return;
+    validateContextWindow(contextWindow, this.contextModel(), [
+      this.contextRequested(),
+      this.contextApplied,
+    ]);
   }
 
   private isServiceTierAvailable(tier: string | null): boolean {
@@ -5984,21 +6557,15 @@ export class CodexAppServerAgentSession implements AgentSession {
     pendingRequest: AgentPermissionRequest;
   }): void {
     const { requestId, response, pendingRequest } = params;
-    let fallbackName: string;
+    let fallbackName = pendingRequest.name;
     if (pendingRequest.name === "CodexBash") {
       fallbackName = "shell";
     } else if (pendingRequest.name === "CodexFileChange") {
       fallbackName = "apply_patch";
-    } else {
-      fallbackName = pendingRequest.name;
     }
     const error = { message: response.message ?? "Permission denied" };
-    // Codex settles a declined command or patch under its own item id; denying on that id
-    // keeps one row instead of a second one for the permission.
     const itemId = pendingRequest.metadata?.itemId;
-    if (typeof itemId === "string") {
-      this.deniedItemErrors.set(itemId, error);
-    }
+    if (typeof itemId === "string") this.deniedItemErrors.set(itemId, error);
     this.emitEvent({
       type: "timeline",
       provider: CODEX_PROVIDER,
@@ -6014,10 +6581,7 @@ export class CodexAppServerAgentSession implements AgentSession {
           input: pendingRequest.input ?? null,
           output: null,
         },
-        metadata: {
-          permissionRequestId: requestId,
-          denied: true,
-        },
+        metadata: { permissionRequestId: requestId, denied: true },
       },
     });
   }
@@ -6050,6 +6614,11 @@ export class CodexAppServerAgentSession implements AgentSession {
         ...(this.instructionSnapshot.describe(threadId)
           ? { paseoInstructionReceipt: this.instructionSnapshot.describe(threadId) }
           : {}),
+        contextWindow: {
+          appliedValue: this.contextApplied,
+          observedWindow: this.contextObservedWindow,
+          usedTokens: this.contextUsedTokens,
+        },
       },
     };
   }
@@ -6126,6 +6695,15 @@ export class CodexAppServerAgentSession implements AgentSession {
     return cut ?? { kind: "unreported" };
   }
 
+  private async cancelPendingContextStart(): Promise<boolean> {
+    const pending = this.pendingForegroundStart;
+    if (!pending) return false;
+    pending.cancelRequested = true;
+    this.wakeContextWaiters();
+    await pending.promise;
+    return this.contextMaintenance;
+  }
+
   async interrupt(): Promise<void> {
     this.activeInterrupt ??= this.interruptForegroundTurn().finally(() => {
       this.activeInterrupt = null;
@@ -6141,11 +6719,7 @@ export class CodexAppServerAgentSession implements AgentSession {
   }
 
   private async interruptForegroundTurn(): Promise<void> {
-    const pendingStart = this.pendingForegroundStart;
-    if (pendingStart) {
-      pendingStart.cancelRequested = true;
-      await pendingStart.promise;
-    }
+    if (await this.cancelPendingContextStart()) return;
     const foregroundTurnId = this.activeForegroundTurnId;
     const nativeTurnId = this.currentTurnId;
     if (!foregroundTurnId && !nativeTurnId) return;
@@ -6192,6 +6766,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
     if (this.pendingForegroundStart) {
       this.pendingForegroundStart.cancelRequested = true;
+      this.wakeContextWaiters();
     }
     this.connectAbort?.abort(new Error("Codex app-server force-stopped"));
 
@@ -6359,11 +6934,11 @@ export class CodexAppServerAgentSession implements AgentSession {
     return this.background.stopItem(id);
   }
 
-  async canStopRuntime(): Promise<boolean> {
-    // A history session released its app-server once it read the thread, so nothing runs.
-    if (this.connectionState === "history-ready") return true;
-    if (
+  private canProbeRuntimeIdle(): boolean {
+    return !(
       this.connectionPromise ||
+      this.contextSwitchPromise ||
+      this.contextCompaction ||
       this.client?.hasPendingRequests() ||
       !this.currentThreadId ||
       this.activeForegroundTurnId ||
@@ -6372,24 +6947,38 @@ export class CodexAppServerAgentSession implements AgentSession {
       this.pendingPermissionHandlers.size ||
       this.getPendingPermissions().length ||
       this.pendingSubAgentNotificationsByThreadId.size
-    )
-      return false;
-    // A disposed transport cannot answer inventory requests. The normal close path
-    // still owns process cleanup.
-    if (!this.client || this.client.isDisposed()) return true;
-    // Older app servers reject this request. A failed or malformed probe must retain
-    // the process: command completion alone does not mean its terminal has exited.
+    );
+  }
+
+  async canStopRuntime(): Promise<boolean> {
+    // A history session released its app-server once it read the thread, so nothing runs.
+    if (this.connectionState === "history-ready") return true;
+    if (!this.canProbeRuntimeIdle()) return false;
+    const client = this.client;
+    // Disposed transports cannot answer inventory requests; normal close owns cleanup.
+    if (!client || client.isDisposed()) return true;
+    return (
+      (await this.nativeTerminalsAreIdle()) &&
+      this.client === client &&
+      !client.hasPendingRequests()
+    );
+  }
+
+  private async nativeTerminalsAreIdle(): Promise<boolean> {
+    const client = this.client;
+    const rootThread = this.currentThreadId;
+    if (!client || !rootThread) return false;
+    // Older app servers reject this request. Failure leaves the native writer retained.
     const loaded = z
       .object({ data: z.array(z.string()) })
-      .parse(await this.client.request("thread/loaded/list", {}, 10_000));
-    const threadIds = new Set([this.currentThreadId, ...loaded.data]);
-    for (const threadId of threadIds) {
+      .parse(await client.request("thread/loaded/list", {}, 10_000));
+    for (const threadId of new Set([rootThread, ...loaded.data])) {
       const response = z
         .object({ data: z.array(z.unknown()), nextCursor: z.string().nullable() })
-        .parse(await this.client.request("thread/backgroundTerminals/list", { threadId }, 10_000));
+        .parse(await client.request("thread/backgroundTerminals/list", { threadId }, 10_000));
       if (response.data.length > 0 || response.nextCursor !== null) return false;
     }
-    return !this.client.hasPendingRequests();
+    return this.client === client && this.currentThreadId === rootThread;
   }
 
   // Remember which turn started a command, so an interrupt ends that turn's commands and
@@ -6521,11 +7110,28 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    if (!this.closePromise) {
+      const closing = this.closeSession();
+      this.closePromise = closing;
+      void closing.catch(() => {
+        if (this.closePromise === closing) this.closePromise = null;
+      });
+    }
+    return this.closePromise;
+  }
+
+  private async closeSession(): Promise<void> {
+    if (this.closed) return;
     this.closed = true;
+    clearTimeout(this.contextTerminalRetry);
+    this.contextTerminalRetry = undefined;
     this.startupAbort.abort(this.createClosedError());
     this.connectAbort?.abort(this.createClosedError());
     this.background.stop();
+    this.contextCompaction?.reject(this.createClosedError());
+    this.wakeContextWaiters();
+    await this.contextSwitchPromise?.catch(() => {});
     this.clearPendingPermissions();
     this.pendingToolCallDetails.clear();
     this.pendingSubAgentNotificationsByThreadId.clear();
@@ -6537,8 +7143,11 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.acceptedTurnId = null;
     this.pendingForegroundTurnIdentification?.resolve(null);
     this.pendingForegroundTurnIdentification = null;
-    await this.disposeClient();
-    this.currentThreadId = null;
+    try {
+      await this.disposeClient();
+    } finally {
+      this.currentThreadId = null;
+    }
   }
 
   private clearPendingPermissions(options?: { preservePlanApprovals?: boolean }): void {
@@ -6549,7 +7158,13 @@ export class CodexAppServerAgentSession implements AgentSession {
       if (pending.kind === "plan") {
         this.recordPlanOutcome(requestId, "canceled");
       }
-      pending.resolve({ decision: "cancel" });
+      if (pending.kind === "mcp_elicitation") {
+        pending.resolve({ action: "cancel", content: null, _meta: null });
+      } else if (pending.kind === "question") {
+        pending.resolve({ answers: {} });
+      } else {
+        pending.resolve({ decision: "cancel" });
+      }
       this.pendingPermissionHandlers.delete(requestId);
       this.pendingPermissions.delete(requestId);
     }
@@ -6563,9 +7178,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     const client = this.client;
     this.connectionState = "disconnected";
     this.currentTurnId = null;
-    if (client) {
-      await client.dispose();
-    }
+    if (client) await client.dispose();
     this.client = null;
   }
 
@@ -6646,6 +7259,7 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   private async executeCompactCommand(): Promise<string | null> {
     try {
+      await this.waitForContextSwitch();
       await this.connect();
       if (this.currentThreadId) {
         await this.ensureThreadLoaded();
@@ -6851,7 +7465,12 @@ export class CodexAppServerAgentSession implements AgentSession {
 
   private buildCodexInnerConfig(): Record<string, unknown> | null {
     const innerConfig: Record<string, unknown> = {};
-    const { service_tier: _tier, plan_mode: _plan, ...codexConfig } = this.providerOptions;
+    const {
+      service_tier: _tier,
+      plan_mode: _plan,
+      context_window: _context,
+      ...codexConfig
+    } = this.providerOptions;
     Object.assign(innerConfig, codexConfig);
     if (this.deps.customCodexConfig) {
       Object.assign(innerConfig, this.deps.customCodexConfig);
@@ -6876,6 +7495,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         }
       }
     }
+    Object.assign(innerConfig, contextWindowConfig(this.contextLaunchValue ?? this.contextApplied));
     const configured = applyCodexToolPolicy(innerConfig, this.config.toolPolicy);
     return Object.keys(configured).length > 0 ? configured : null;
   }
@@ -6960,11 +7580,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     return this.pendingNotifications;
   }
 
-  private async processNotification(method: string, params: unknown): Promise<void> {
-    if (method === CODEX_MCP_STARTUP_STATUS_METHOD) {
-      this.logMcpStartupStatus(params);
-      return;
-    }
+  private handleResolvedServerRequest(method: string, params: unknown): boolean {
     const notificationParams = toObjectRecord(params);
     if (method === "serverRequest/resolved" && typeof notificationParams?.requestId === "number") {
       const requestId = this.mcpElicitationPermissionIds.get(notificationParams.requestId);
@@ -6972,7 +7588,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         const pending = this.pendingPermissionHandlers.get(requestId);
         this.mcpElicitationPermissionIds.delete(notificationParams.requestId);
         if (!pending) {
-          return;
+          return true;
         }
         this.pendingPermissions.delete(requestId);
         this.pendingPermissionHandlers.delete(requestId);
@@ -6984,8 +7600,18 @@ export class CodexAppServerAgentSession implements AgentSession {
           resolution: { behavior: "deny", interrupt: true },
         });
       }
+      return true;
+    }
+    return false;
+  }
+
+  private async processNotification(method: string, params: unknown): Promise<void> {
+    if (method === CODEX_MCP_STARTUP_STATUS_METHOD) {
+      this.logMcpStartupStatus(params);
       return;
     }
+    if (this.handleContextGoalNotification(method, params)) return;
+    if (this.handleResolvedServerRequest(method, params)) return;
     const parsed = CodexNotificationSchema.parse({ method, params });
     this.traceParsedNotification(method, params, parsed);
     if (parsed.kind === "hook_completed") {
@@ -7367,6 +7993,10 @@ export class CodexAppServerAgentSession implements AgentSession {
     if (!this.isContextCompactionItem(item)) {
       return false;
     }
+    if (this.contextCompaction) {
+      this.contextCompaction.completed = true;
+      this.finishContextCompaction();
+    }
     const consumedPendingCompaction = this.consumePendingRootCompaction(item.id);
     const hasDifferentPendingCompaction =
       this.pendingRootCompactionItemIds.size > 0 || this.pendingAnonymousRootCompactions > 0;
@@ -7473,6 +8103,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     // is re-sent only when its status or label changes.
     const cardChanged = !isDeepStrictEqual(nextToolCall, state.toolCall);
     state.toolCall = nextToolCall;
+    queueMicrotask(() => this.scheduleContextSwitch());
     for (const childThreadId of state.childThreadIds) {
       this.emitProviderSubagentUpsert(childThreadId, state, resolvedStatus);
     }
@@ -7748,6 +8379,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
     this.markCurrentThreadSaved(parsed.threadId);
     this.confirmNativeTurn(parsed.turnId);
+    if (this.contextMaintenance) return;
     if (this.resolveForegroundSettlement !== null) {
       this.getTurnTerminalRecord(parsed.turnId).interruptAccepted = true;
     }
@@ -7797,6 +8429,21 @@ export class CodexAppServerAgentSession implements AgentSession {
     });
   }
 
+  private finishContextMaintenanceTurn(
+    parsed: Extract<ParsedCodexNotification, { kind: "turn_completed" }>,
+  ): void {
+    this.contextMaintenance = false;
+    if (parsed.status !== "completed")
+      this.contextCompaction?.reject(
+        new Error(parsed.errorMessage ?? "Context compaction did not complete"),
+      );
+    this.currentTurnId = null;
+    if (this.contextCompaction) this.contextCompaction.completed = true;
+    this.completePendingRootCompactions();
+    this.finishContextCompaction();
+    this.scheduleContextSwitch();
+  }
+
   private handleTurnCompletedNotification(
     parsed: Extract<ParsedCodexNotification, { kind: "turn_completed" }>,
   ): void {
@@ -7810,6 +8457,10 @@ export class CodexAppServerAgentSession implements AgentSession {
         status = "canceled";
       }
       this.emitSubAgentActivityUpdate(subAgentCallId, status);
+      return;
+    }
+    if (this.contextMaintenance) {
+      this.finishContextMaintenanceTurn(parsed);
       return;
     }
     this.completePendingRootCompactions();
@@ -7882,6 +8533,7 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.pendingForegroundTurnIdentification = null;
     this.pendingSubAgentNotificationsByThreadId.clear();
     this.resetTurnTrackingState();
+    this.scheduleContextSwitch();
   }
 
   private handleTurnErrorNotification(
@@ -8023,10 +8675,39 @@ export class CodexAppServerAgentSession implements AgentSession {
     }
   }
 
+  private observeContextWindow(): void {
+    // Resume can replay usage for the previous window; only live turns confirm this one.
+    if (this.currentTurnId && !this.contextSwitchPromise) {
+      const observed = this.latestUsage?.contextWindowMaxTokens;
+      const percent = this.contextModel()?.effective_context_window_percent;
+      const expected =
+        this.contextApplied !== "default" && percent
+          ? Math.floor((Number(this.contextApplied) * percent) / 100)
+          : undefined;
+      const previousError = this.contextError;
+      if (observed && expected && observed !== expected)
+        this.contextError = `Codex reports ${observed} usable tokens; the selected preset expected ${expected}. Select Default or refresh the model catalog.`;
+      if (observed !== this.contextObservedWindow || this.contextError !== previousError) {
+        this.contextObservedWindow = observed;
+        this.publishContextState();
+      }
+    }
+  }
+
   private handleTokenUsageUpdatedNotification(
     parsed: Extract<ParsedCodexNotification, { kind: "token_usage_updated" }>,
   ): void {
+    if (parsed.threadId && parsed.threadId !== this.currentThreadId) return;
     this.latestUsage = toAgentUsage(parsed.tokenUsage);
+    const last = toObjectRecord(toObjectRecord(parsed.tokenUsage)?.last);
+    const used = last?.totalTokens ?? last?.total_tokens;
+    this.contextUsedTokens =
+      typeof used === "number" && Number.isFinite(used) && used >= 0 ? used : undefined;
+    this.observeContextWindow();
+    if (this.contextCompaction) {
+      this.contextCompaction.freshUsage = true;
+      this.finishContextCompaction();
+    }
     if (this.latestUsage) {
       this.notifySubscribers({
         type: "usage_updated",
@@ -8143,6 +8824,10 @@ export class CodexAppServerAgentSession implements AgentSession {
   ): void {
     if (parsed.threadId !== this.currentThreadId) {
       return;
+    }
+    if (this.contextCompaction) {
+      this.contextCompaction.completed = true;
+      this.finishContextCompaction();
     }
     if (this.unpairedCompactionItemCompletions > 0) {
       this.unpairedCompactionItemCompletions -= 1;
@@ -8964,8 +9649,8 @@ export class CodexAppServerAgentSession implements AgentSession {
         mode: z.enum(["form", "openai/form", "url"]),
         message: z.string(),
         requestedSchema: z.unknown().optional(),
-        url: z.string().optional(),
-        elicitationId: z.string().optional(),
+        url: z.string().nullish(),
+        elicitationId: z.string().nullish(),
         _meta: z.unknown().optional(),
       })
       .parse(params);
@@ -9106,6 +9791,7 @@ export class CodexAppServerAgentClient implements AgentClient {
   };
   private goalsEnabledPromise: Promise<boolean> | null = null;
   private autoReviewEnabledPromise: Promise<boolean> | null = null;
+  private readonly contextCatalog = new CodexContextCatalogCache();
 
   constructor(
     private readonly logger: Logger,
@@ -9168,6 +9854,42 @@ export class CodexAppServerAgentClient implements AgentClient {
       runtimeSettings: this.runtimeSettings,
       codexHome: resolveCodexHomeDir(buildCodexAppServerEnv(this.runtimeSettings, launchEnv)),
       customCodexConfig: this.customProviderConfig(),
+      loadContextModels:
+        this.deps.loadContextModels ??
+        (async (cwd, userAgent) => {
+          // Custom model ids do not establish equivalence to an OpenAI model catalog.
+          if (
+            this.deps.providerInstance?.extends === CODEX_PROVIDER ||
+            !userAgent ||
+            !codexVersionAtLeast(userAgent, [0, 164, 0])
+          )
+            return [];
+          const prefix = await resolveCodexLaunchPrefix(this.runtimeSettings);
+          const environment = buildCodexAppServerEnv(this.runtimeSettings, launchEnv);
+          const home = resolveCodexHomeDir(environment);
+          // File identity changes on login, config replacement, or a native catalog refresh.
+          // No authentication file contents are read or included in the cache key.
+          const catalogFiles = await Promise.all(
+            ["auth.json", "config.toml", "models_cache.json"].map(async (name) => {
+              try {
+                const stat = await fs.stat(path.join(home, name));
+                return [stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs];
+              } catch {
+                return null;
+              }
+            }),
+          );
+          const identity = JSON.stringify([prefix, userAgent, cwd, home, catalogFiles]);
+          return await this.contextCatalog.read(identity, async () => {
+            const result = await execCommand(prefix.command, [...prefix.args, "debug", "models"], {
+              cwd,
+              baseEnv: environment,
+              timeout: 15000,
+              maxBuffer: 16 * 1024 * 1024,
+            });
+            return parseCodexContextModels(JSON.parse(result.stdout));
+          });
+        }),
     };
   }
 
@@ -9244,11 +9966,23 @@ export class CodexAppServerAgentClient implements AgentClient {
     const launchPrefix = await processPort.resolvePrefix({ runtimeSettings: this.runtimeSettings });
     const args = [...launchPrefix.args, "app-server"];
     if (options.agentId) {
-      // Codex shell inheritance can filter the caller ID out of tool subprocesses.
       args.push(
         "-c",
         `shell_environment_policy.set.PASEO_AGENT_ID=${JSON.stringify(options.agentId)}`,
       );
+    }
+    const customProviderConfig = this.customProviderConfig();
+    if (customProviderConfig) {
+      args.push("-c", `model_provider=${JSON.stringify(customProviderConfig.model_provider)}`);
+      const providers = Object.entries(customProviderConfig.model_providers).map(
+        ([providerId, config]) => {
+          const fields = Object.entries(config).map(
+            ([key, value]) => `${JSON.stringify(key)} = ${JSON.stringify(value)}`,
+          );
+          return `${JSON.stringify(providerId)} = { ${fields.join(", ")} }`;
+        },
+      );
+      args.push("-c", `model_providers={ ${providers.join(", ")} }`);
     }
     if (options.goalsEnabled) {
       args.push("--enable", "goals");
@@ -9421,16 +10155,39 @@ export class CodexAppServerAgentClient implements AgentClient {
       // unless told otherwise, lists only the provider its own config selects.
       // Include legacy custom ids, but keep Codex built-in sessions separate.
       const customProviderConfig = this.customProviderConfig();
-      const modelProviders = customProviderConfig
-        ? Object.keys(customProviderConfig.model_providers)
-        : undefined;
-      const allThreads = await readCodexThreadWindow(client, this.logger, {
-        limit: listLimit,
-        cwd: options?.cwd,
-        ...(modelProviders ? { modelProviders } : {}),
-      });
+      let modelProviders: string[] | undefined;
+      if (customProviderConfig && this.deps.providerInstance) {
+        modelProviders = Object.keys(customProviderConfig.model_providers);
+        if (!CODEX_BUILTIN_MODEL_PROVIDER_IDS.has(this.deps.providerInstance.id)) {
+          modelProviders.push(this.deps.providerInstance.id);
+        }
+      }
+      // Codex lists either active or archived threads, never both. Each native
+      // list needs its own bounded window and cursor; merge before applying the
+      // shared candidate limit so one archive state cannot take all the slots.
+      const windows = await Promise.all(
+        [false, true].map((archived) =>
+          readCodexThreadWindow(client, this.logger, {
+            limit: listLimit,
+            archived,
+            cwd: options?.cwd,
+            ...(modelProviders ? { modelProviders } : {}),
+          }),
+        ),
+      );
+      const seen = new Set<unknown>();
+      const allThreads = windows
+        .flat()
+        .sort((a, b) => codexThreadActivitySeconds(b) - codexThreadActivitySeconds(a))
+        .filter((thread) => {
+          // A concurrent archive/unarchive can expose the same id in both lists.
+          const identity = typeof thread.id === "string" ? thread.id : thread;
+          if (seen.has(identity)) return false;
+          seen.add(identity);
+          return true;
+        });
       const threads = filterCodexThreadsByCwd(allThreads, options?.cwd);
-      return threads.slice(0, limit).map((thread) => {
+      return threads.slice(0, Math.min(listLimit, limit)).map((thread) => {
         const threadId = typeof thread.id === "string" ? thread.id : "";
         const cwd = typeof thread.cwd === "string" ? thread.cwd : process.cwd();
         const preview = typeof thread.preview === "string" ? thread.preview : null;
@@ -9442,11 +10199,7 @@ export class CodexAppServerAgentClient implements AgentClient {
           title,
           firstPromptPreview: preview,
           lastPromptPreview: preview,
-          lastActivityAt: new Date(
-            ((typeof thread.updatedAt === "number" ? thread.updatedAt : undefined) ??
-              (typeof thread.createdAt === "number" ? thread.createdAt : undefined) ??
-              0) * 1000,
-          ),
+          lastActivityAt: new Date(codexThreadActivitySeconds(thread) * 1000),
         };
       });
     } finally {

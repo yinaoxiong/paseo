@@ -2613,29 +2613,11 @@ function readLastUsageIteration(usage: unknown): Record<string, unknown> | undef
 }
 
 function readUsageTokenTotal(usage: Record<string, unknown>): number | undefined {
-  const usageWithCacheCreation = usage as typeof usage & {
-    cache_creation_input_tokens?: unknown;
-  };
   const inputTokens =
-    typeof usage.input_tokens === "number" && Number.isFinite(usage.input_tokens)
-      ? usage.input_tokens
-      : 0;
-  const cacheCreationInputTokens =
-    typeof usageWithCacheCreation.cache_creation_input_tokens === "number" &&
-    Number.isFinite(usageWithCacheCreation.cache_creation_input_tokens)
-      ? usageWithCacheCreation.cache_creation_input_tokens
-      : 0;
-  const cacheReadInputTokens =
-    typeof usage.cache_read_input_tokens === "number" &&
-    Number.isFinite(usage.cache_read_input_tokens)
-      ? usage.cache_read_input_tokens
-      : 0;
-  const outputTokens =
-    typeof usage.output_tokens === "number" && Number.isFinite(usage.output_tokens)
-      ? usage.output_tokens
-      : 0;
-  const total = inputTokens + cacheCreationInputTokens + cacheReadInputTokens + outputTokens;
-  return total > 0 ? total : undefined;
+    (readUsageCount(usage, "input_tokens") ?? 0) +
+    (readUsageCount(usage, "cache_creation_input_tokens") ?? 0) +
+    (readUsageCount(usage, "cache_read_input_tokens") ?? 0);
+  return inputTokens > 0 ? inputTokens + (readUsageCount(usage, "output_tokens") ?? 0) : undefined;
 }
 
 function readActiveUsageTokens(usage: unknown): number | undefined {
@@ -2671,12 +2653,14 @@ class ClaudeContextUsageState {
   private streamRequestOutputTokens: number | undefined;
   private compactedContextWindowUsedTokens: number | undefined;
   private completedResultTurns = 0;
+  private streamRequestCount = 0;
 
   constructor(initialContextWindowMaxTokens?: number) {
     this.contextWindowMaxTokens = initialContextWindowMaxTokens;
   }
 
   beginTurn(): void {
+    this.streamRequestCount = 0;
     this.streamRequestInputUsage = undefined;
     this.streamRequestOutputTokens = undefined;
     this.compactedContextWindowUsedTokens = undefined;
@@ -2701,6 +2685,7 @@ class ClaudeContextUsageState {
     }
     const eventType = readTrimmedString(streamEvent.type);
     if (eventType === "message_start") {
+      this.streamRequestCount += 1;
       const inputUsage = readStreamRequestInputUsage(streamEvent);
       if (!inputUsage) {
         return null;
@@ -2752,9 +2737,15 @@ class ClaudeContextUsageState {
         usage.contextWindowMaxTokens = modelContextWindowMaxTokens;
       }
 
+      // Gateways can withhold all input counts until result, on every turn. Aggregate
+      // usage is safe only for a single request; normal tool loops must use their last
+      // streamed request or iteration rather than sum every request into the meter.
+      const inputWithheld = this.streamInputTokens() === 0;
+      const canUseAggregateTotal =
+        this.streamRequestCount <= 1 && (this.completedResultTurns === 0 || inputWithheld);
       const activeResultUsageTokens =
         readActiveUsageTokens(message.usage) ??
-        (this.completedResultTurns === 0 ? readLegacyResultUsageTokens(message.usage) : undefined);
+        (canUseAggregateTotal ? readLegacyResultUsageTokens(message.usage) : undefined);
       const usedTokens =
         this.streamUsedTokens() ?? activeResultUsageTokens ?? this.compactedContextWindowUsedTokens;
       if (usedTokens !== undefined) {
@@ -2767,17 +2758,24 @@ class ClaudeContextUsageState {
     }
   }
 
-  private streamUsedTokens(): number | undefined {
+  private streamInputTokens(): number | undefined {
     const inputUsage = this.streamRequestInputUsage;
-    if (!inputUsage || typeof this.streamRequestOutputTokens !== "number") {
+    if (!inputUsage) {
       return undefined;
     }
-    const usedTokens =
-      inputUsage.inputTokens +
-      inputUsage.cacheCreationInputTokens +
-      inputUsage.cacheReadInputTokens +
-      this.streamRequestOutputTokens;
-    return usedTokens > 0 ? usedTokens : undefined;
+    return (
+      inputUsage.inputTokens + inputUsage.cacheCreationInputTokens + inputUsage.cacheReadInputTokens
+    );
+  }
+
+  private streamUsedTokens(): number | undefined {
+    const inputTokens = this.streamInputTokens();
+    // A real Claude request includes its system prompt. Zero means the gateway has
+    // withheld input usage, so output alone cannot describe the context window.
+    if (!inputTokens || typeof this.streamRequestOutputTokens !== "number") {
+      return undefined;
+    }
+    return inputTokens + this.streamRequestOutputTokens;
   }
 
   private createUsageUpdatedEvent(contextWindowUsedTokens: number): AgentStreamEvent {

@@ -354,8 +354,10 @@ export class CodexAppServerClient {
   }
 
   dispose(): Promise<void> {
-    this.disposing ??= this.disposeProcess().finally(() => {
+    this.disposing ??= this.disposeProcess().catch((error: unknown) => {
+      // A failed termination is retryable. Do not treat a closed stream as exit.
       this.disposing = null;
+      throw error;
     });
     return this.disposing;
   }

@@ -480,6 +480,22 @@ export type ACPCatalogModelResolver = (
   context: ACPCatalogModelResolverContext,
 ) => Promise<AgentModelDefinition[]>;
 
+export interface ACPModelConfigOptionsResolverContext {
+  // Starts an initialized probe without a session only when the resolver needs one.
+  connect: () => Promise<Pick<ClientSideConnection, "extMethod">>;
+  modelId: string;
+  runRequest: <T>(request: () => Promise<T>) => Promise<T>;
+}
+
+/**
+ * Draft control listings describe the requested model, not the probe session's current one.
+ * Providers whose model switches have side effects return that model's config options without
+ * selecting it; an empty list means the model offers none.
+ */
+export type ACPModelConfigOptionsResolver = (
+  context: ACPModelConfigOptionsResolverContext,
+) => Promise<SessionConfigOption[]>;
+
 interface ACPAgentClientOptions {
   provider: string;
   // Provider id usage sources match a session against; ACP sessions without one report no usage.
@@ -489,6 +505,7 @@ interface ACPAgentClientOptions {
   defaultCommand: [string, ...string[]];
   defaultModes?: AgentMode[];
   catalogModelResolver?: ACPCatalogModelResolver;
+  modelConfigOptionsResolver?: ACPModelConfigOptionsResolver;
   modelTransformer?: (models: AgentModelDefinition[]) => AgentModelDefinition[];
   sessionResponseTransformer?: (response: SessionStateResponse) => SessionStateResponse;
   configOptionsTransformer?: (configOptions: SessionConfigOption[]) => SessionConfigOption[];
@@ -1101,6 +1118,7 @@ export class ACPAgentClient implements AgentClient {
   protected readonly defaultCommand: [string, ...string[]];
   protected readonly defaultModes: AgentMode[];
   private readonly catalogModelResolver?: ACPCatalogModelResolver;
+  private readonly modelConfigOptionsResolver?: ACPModelConfigOptionsResolver;
   private readonly modelTransformer?: (models: AgentModelDefinition[]) => AgentModelDefinition[];
   private readonly sessionResponseTransformer?: (
     response: SessionStateResponse,
@@ -1150,6 +1168,7 @@ export class ACPAgentClient implements AgentClient {
     this.defaultCommand = options.defaultCommand;
     this.defaultModes = options.defaultModes ?? [];
     this.catalogModelResolver = options.catalogModelResolver;
+    this.modelConfigOptionsResolver = options.modelConfigOptionsResolver;
     this.modelTransformer = options.modelTransformer;
     this.sessionResponseTransformer = options.sessionResponseTransformer;
     this.configOptionsTransformer = options.configOptionsTransformer;
@@ -1387,6 +1406,33 @@ export class ACPAgentClient implements AgentClient {
     }
 
     this.assertProvider(config);
+    if (config.model && this.modelConfigOptionsResolver) {
+      const probes: SpawnedACPProcess[] = [];
+      try {
+        const modelOptions = await this.modelConfigOptionsResolver({
+          connect: async () => {
+            probes[0] ??= await this.spawnProcess(PROBE_ENV);
+            return probes[0].connection;
+          },
+          modelId: config.model,
+          runRequest: (request) => this.runACPRequest(request),
+        });
+        const configOptions = this.configOptionsTransformer
+          ? this.configOptionsTransformer(modelOptions)
+          : modelOptions;
+        const defaults = featureValuesFromACP(configOptions, this.configFeatureOptions);
+        const controls = deriveControlsFromACP(configOptions, this.configFeatureOptions);
+        for (const control of controls) {
+          if (control.type === "select") control.defaultValue = defaults[control.key];
+        }
+        return {
+          controls: [ACP_AUTO_ACCEPT_CONTROL, ...controls],
+          options: { ...defaults, ...options },
+        };
+      } finally {
+        for (const probe of probes) await this.closeProbe(probe);
+      }
+    }
     const probe = await this.spawnProcess(PROBE_ENV);
     let probeSessionId: string | null = null;
     try {
@@ -2984,9 +3030,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     const requestedValue = normalizeConfigFeatureValue(value);
     const choice = findSelectConfigChoice({ option, value: requestedValue });
     if (!choice) {
-      throw new Error(
-        `${this.provider} feature '${featureId}' does not include option '${requestedValue}'`,
-      );
+      throw new Error(this.featureValueUnavailableMessage(featureId, requestedValue));
     }
 
     const { connection, sessionId } = this;
@@ -3803,10 +3847,11 @@ export class ACPAgentSession implements AgentSession, ACPClient {
       if (!Object.prototype.hasOwnProperty.call(configuredFeatureValues, featureOption.id)) {
         continue;
       }
+      const value = configuredFeatureValues[featureOption.id];
       try {
-        await this.setConfigFeature(featureOption.id, configuredFeatureValues[featureOption.id]);
+        await this.setConfigFeature(featureOption.id, value);
       } catch (error) {
-        if (!this.isStaleFeatureValueError(error, featureOption.id, switchedModel)) {
+        if (!this.isStaleFeatureValueError(error, featureOption.id, value, switchedModel)) {
           throw error;
         }
         this.logger.warn(
@@ -3870,9 +3915,13 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   private isStaleFeatureValueError(
     error: unknown,
     featureId: string,
+    value: unknown,
     switchedModel: boolean,
   ): boolean {
-    if (this.isFeatureUnavailableError(error, featureId)) {
+    if (
+      this.isFeatureUnavailableError(error, featureId) ||
+      this.isFeatureValueUnavailableError(error, featureId, value)
+    ) {
       return true;
     }
     return switchedModel && isACPInvalidParams(error);
@@ -3896,6 +3945,22 @@ export class ACPAgentSession implements AgentSession, ACPClient {
 
   private isFeatureUnavailableError(error: unknown, featureId: string): boolean {
     return error instanceof Error && error.message === this.featureUnavailableMessage(featureId);
+  }
+
+  private featureValueUnavailableMessage(featureId: string, value: string): string {
+    return `${this.provider} feature '${featureId}' does not include option '${value}'`;
+  }
+
+  private isFeatureValueUnavailableError(
+    error: unknown,
+    featureId: string,
+    value: unknown,
+  ): boolean {
+    return (
+      typeof value === "string" &&
+      error instanceof Error &&
+      error.message === this.featureValueUnavailableMessage(featureId, value)
+    );
   }
 
   private translateSessionUpdate(update: SessionUpdate): AgentStreamEvent[] {
