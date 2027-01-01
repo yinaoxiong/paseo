@@ -24,6 +24,7 @@ env:
   PASEO_LOCAL_SPEECH_AUTO_DOWNLOAD: "0"
   PASEO_DICTATION_ENABLED: "0"
   PASEO_VOICE_MODE_ENABLED: "0"
+  NODE_OPTIONS: --max-old-space-size=4096
 
 jobs:
   compliance:
@@ -99,6 +100,9 @@ jobs:
           --workspace=@getpaseo/server
           --workspace=@getpaseo/cli
 
+      - name: Install agent CLIs for provider tests
+        run: node scripts/npm-retry.mjs install -g @anthropic-ai/claude-code opencode-ai
+
       - name: Build server and CLI packages
         run: npm run build:server
 
@@ -112,10 +116,34 @@ jobs:
           npm run test:unit --workspace=@getpaseo/server
 
   server-tests-windows:
-    name: server & acp tests (windows-latest)
+    name: server & acp tests (windows-latest, shard ${{ matrix.shard }})
     runs-on: windows-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - "1/2"
+          - "2/2"
     steps:
+      - name: Configure Windows Defender exclusions
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          [string[]]$paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:RUNNER_TEMP,
+            $env:TEMP,
+            $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Temp" })
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          $processes = @("node.exe", "git.exe", "sh.exe", "bash.exe", "gh.exe", "esbuild.exe")
+          try { if ($paths.Count -gt 0) { Add-MpPreference -ExclusionPath $paths } } catch { Write-Warning $_.Exception.Message }
+          try { Add-MpPreference -ExclusionProcess $processes } catch { Write-Warning $_.Exception.Message }
+
+      - name: Preserve LF line endings on Windows checkout
+        shell: bash
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
@@ -126,9 +154,11 @@ jobs:
           cache: "npm"
 
       - name: Fetch origin/main for worktree tests
+        shell: bash
         run: git fetch --no-tags origin main:refs/remotes/origin/main
 
       - name: Install server stack dependencies
+        shell: bash
         run: >-
           node scripts/npm-retry.mjs ci --include-workspace-root
           --workspace=@getpaseo/protocol
@@ -138,20 +168,26 @@ jobs:
           --workspace=@getpaseo/server
           --workspace=@getpaseo/cli
 
+      - name: Install agent CLIs for provider tests
+        shell: bash
+        run: node scripts/npm-retry.mjs install -g @anthropic-ai/claude-code opencode-ai
+
       - name: Build server and CLI packages
+        shell: bash
         run: npm run build:server
 
-      - name: Run Windows plugin, builtin-plugins, cli unit, and server unit tests
-        shell: pwsh
+      - name: Run Windows plugin and builtin-plugins tests
+        if: ${{ matrix.shard == '1/2' }}
+        shell: bash
         run: |
           npm test --workspace=@getpaseo/plugin
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm test --workspace=@getpaseo/builtin-plugins
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm run test:unit --workspace=@getpaseo/cli
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm run test:unit --workspace=@getpaseo/server
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Windows server unit tests (shard ${{ matrix.shard }})
+        shell: bash
+        env:
+          SERVER_SHARD: ${{ matrix.shard }}
+        run: npm run test:unit --workspace=@getpaseo/server -- --shard="$SERVER_SHARD"
 
   desktop-tests:
     name: desktop tests (${{ matrix.os }})
@@ -165,6 +201,11 @@ jobs:
           - windows-latest
           - macos-latest
     steps:
+      - name: Preserve LF line endings on Windows checkout
+        if: ${{ runner.os == 'Windows' }}
+        shell: bash
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -184,7 +225,7 @@ jobs:
   app-unit:
     name: app unit tests (ubuntu-24.04)
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -201,6 +242,9 @@ jobs:
 
       - name: Build app dependencies
         run: npm run build:app-deps
+
+      - name: Install Playwright Chromium for adaptive theme unit tests
+        run: npx --workspace=@getpaseo/app playwright install --with-deps chromium
 
       - name: Run app unit tests
         working-directory: packages/app

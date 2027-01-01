@@ -1847,3 +1847,36 @@ test("personal-release.yml isolates unprivileged Phase 1 builds from protected P
     }
   }
 });
+
+test("personal-ci.yml keeps runner memory, agent CLIs, Playwright, and LF checkout settings", () => {
+  const ci = loadWorkflowYaml(".github/workflows/personal-ci.yml");
+  assert.match(String(ci.env?.NODE_OPTIONS ?? ""), /--max-old-space-size=4096/);
+  const linuxRuns = (ci.jobs["server-tests-linux"].steps ?? [])
+    .map((s) => String(s.run ?? ""))
+    .join("\n");
+  assert.match(linuxRuns, /@anthropic-ai\/claude-code/);
+  const winSteps = ci.jobs["server-tests-windows"].steps ?? [];
+  const winCheckoutIdx = winSteps.findIndex((s) =>
+    String(s.uses ?? "").startsWith("actions/checkout@"),
+  );
+  const winCrlfIdx = winSteps.findIndex((s) => String(s.run ?? "").includes("core.autocrlf false"));
+  assert.ok(
+    winCrlfIdx >= 0 && winCrlfIdx < winCheckoutIdx,
+    "server-tests-windows must disable autocrlf before checkout",
+  );
+  const appUnitRuns = (ci.jobs["app-unit"].steps ?? []).map((s) => String(s.run ?? "")).join("\n");
+  assert.match(appUnitRuns, /playwright install --with-deps chromium/);
+
+  const rel = loadWorkflowYaml(".github/workflows/personal-release.yml");
+  const relWinSteps = rel.jobs["build-desktop-windows"].steps ?? [];
+  const relWinCheckoutIdx = relWinSteps.findIndex((s) =>
+    String(s.uses ?? "").startsWith("actions/checkout@"),
+  );
+  const relWinCrlfIdx = relWinSteps.findIndex((s) =>
+    String(s.run ?? "").includes("core.autocrlf false"),
+  );
+  assert.ok(
+    relWinCrlfIdx >= 0 && relWinCrlfIdx < relWinCheckoutIdx,
+    "build-desktop-windows must disable autocrlf before checkout",
+  );
+});

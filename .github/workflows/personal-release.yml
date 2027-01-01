@@ -201,6 +201,24 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
+      - name: Configure Windows Defender exclusions
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          [string[]]$paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:RUNNER_TEMP,
+            $env:TEMP,
+            $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "Temp" })
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          $processes = @("node.exe", "git.exe", "sh.exe", "bash.exe", "gh.exe", "esbuild.exe")
+          try { if ($paths.Count -gt 0) { Add-MpPreference -ExclusionPath $paths } } catch { Write-Warning $_.Exception.Message }
+          try { Add-MpPreference -ExclusionProcess $processes } catch { Write-Warning $_.Exception.Message }
+
+      - name: Preserve LF line endings on Windows checkout
+        shell: bash
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
