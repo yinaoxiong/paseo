@@ -721,9 +721,19 @@ export class AgentStorageTable {
   }
 
   /** Batch-hydrates full records for the given IDs in one indexed query. */
-  getMany(agentIds: readonly string[]): Map<string, StoredAgentRecord> {
+  getMany(
+    agentIds: readonly string[],
+    options?: { withoutWorkspaceOnly?: boolean },
+  ): Map<string, StoredAgentRecord> {
     if (agentIds.length === 0) return new Map();
     const uniqueIds = Array.from(new Set(agentIds));
+    if (options?.withoutWorkspaceOnly) {
+      const unbound = this.readRecords(
+        "SELECT id, record_json FROM agents WHERE id IN (SELECT value FROM json_each(?)) AND workspace_id IS NULL",
+        JSON.stringify(uniqueIds),
+      );
+      return new Map(unbound.map((record) => [record.id, record]));
+    }
     const records =
       uniqueIds.length === 1
         ? this.readRecords("SELECT id, record_json FROM agents WHERE id = ?", uniqueIds[0]!)

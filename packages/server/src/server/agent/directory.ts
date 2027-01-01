@@ -1244,6 +1244,37 @@ export class AgentDirectory {
     return { filter: sqlFilter, checkProviderVisibleInJs };
   }
 
+  private async storedOverlayRecords(
+    ctx: BoundedQueryContext,
+    order: AgentRowOrder,
+    liveIds: ReadonlySet<string>,
+  ): Promise<Map<string, StoredAgentRecord>> {
+    const { filter, workspaceScope } = ctx;
+    const records = new Map<string, StoredAgentRecord>();
+    // Busy non-live agents can have a higher in-memory priority than SQLite reports.
+    if (sortIncludesStatusPriority(order) && filter.archived !== "only") {
+      const busy = this.deps.manager
+        .listBusyAgentIds()
+        .filter((id) => matchesRequestedAgent(filter, id) && !liveIds.has(id));
+      for (const [id, record] of await this.hydrateStoredIds(busy)) {
+        if (!record.archivedAt) records.set(id, record);
+      }
+    }
+    // Backfill can leave legacy records unbound. Only an explicit ID request can
+    // select them. Ordinary page reads and workspace counts stay workspace-only.
+    if (filter.agentIds && workspaceScope.kind === "all" && !filter.requireWorkspaceId) {
+      const ids = [...filter.agentIds].filter((id) => !liveIds.has(id) && !records.has(id));
+      for (let offset = 0; offset < ids.length; offset += MAX_AGENT_QUERY_LIMIT) {
+        const chunk = ids.slice(offset, offset + MAX_AGENT_QUERY_LIMIT);
+        const unbound = await this.deps.storage.getMany(chunk, { withoutWorkspaceOnly: true });
+        for (const [id, record] of unbound) {
+          if (!record.workspaceId) records.set(id, record);
+        }
+      }
+    }
+    return records;
+  }
+
   private async buildOverlay(
     ctx: BoundedQueryContext,
     order: AgentRowOrder,
@@ -1270,29 +1301,16 @@ export class AgentDirectory {
       }
     }
 
-    // When sorting by `status_priority`, unarchived non-live stored agents with active background
-    // work or awaited subagents have priority 2 in memory even while SQLite has `last_status = idle`.
-    if (sortIncludesStatusPriority(order) && filter.archived !== "only") {
-      const nonLiveBusyIds = this.deps.manager
-        .listBusyAgentIds()
-        .filter((id) => matchesRequestedAgent(filter, id) && !liveIds.has(id));
-      if (nonLiveBusyIds.length > 0) {
-        const busyRecords = await this.hydrateStoredIds(nonLiveBusyIds);
-        for (const record of busyRecords.values()) {
-          if (record.internal || record.archivedAt) continue;
-          overlayExcludeIds.push(record.id);
-          if (!this.deps.isProviderVisible(record.provider)) continue;
-          if (
-            !filter.includeUnavailablePersisted &&
-            !isStoredAgentProviderAvailable(record, providers)
-          ) {
-            continue;
-          }
-          const snapshot = this.deps.projectStored(record, providers);
-          if (this.matchesOverlaySnapshot(snapshot, filter, workspaceScope)) {
-            overlay.push(toOverlayDirectoryItem(snapshot, order));
-          }
-        }
+    const stored = await this.storedOverlayRecords(ctx, order, liveIds);
+    for (const record of stored.values()) {
+      if (record.internal) continue;
+      overlayExcludeIds.push(record.id);
+      if (!this.deps.isProviderVisible(record.provider)) continue;
+      if (!filter.includeUnavailablePersisted && !isStoredAgentProviderAvailable(record, providers))
+        continue;
+      const snapshot = this.deps.projectStored(record, providers);
+      if (this.matchesOverlaySnapshot(snapshot, filter, workspaceScope)) {
+        overlay.push(toOverlayDirectoryItem(snapshot, order));
       }
     }
 

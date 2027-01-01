@@ -419,7 +419,10 @@ export class AgentStorage {
   }
 
   /** Batch-hydrates full records for `agentIds`, serving unarchived records from memory first. */
-  async getMany(agentIds: readonly string[]): Promise<Map<string, StoredAgentRecord>> {
+  async getMany(
+    agentIds: readonly string[],
+    options?: { withoutWorkspaceOnly?: boolean },
+  ): Promise<Map<string, StoredAgentRecord>> {
     const table = await this.load();
     const result = new Map<string, StoredAgentRecord>();
     if (agentIds.length === 0) return result;
@@ -430,13 +433,14 @@ export class AgentStorage {
       seen.add(agentId);
       const cached = this.active.get(agentId);
       if (cached) {
+        if (options?.withoutWorkspaceOnly && cached.workspaceId) continue;
         result.set(agentId, cached);
       } else {
         missing.push(agentId);
       }
     }
     if (missing.length > 0) {
-      for (const [id, record] of table.getMany(missing)) {
+      for (const [id, record] of table.getMany(missing, options)) {
         result.set(id, record);
       }
     }

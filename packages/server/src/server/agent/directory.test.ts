@@ -1021,7 +1021,7 @@ test("bounded history with database time sorts enforces agentIds across live/arc
       live: [liveKeep, liveDrop],
       storage: {
         get: async (id) => table.get(id),
-        getMany: async (ids) => table.getMany(ids),
+        getMany: async (ids, options) => table.getMany(ids, options),
         queryRows: async (query) => table.queryRows(query),
         countByWorkspace: async (filter) => table.countByWorkspace(filter),
         listActive: () => scanStorage.listActive(),
@@ -1114,4 +1114,72 @@ test("bounded history with database time sorts enforces agentIds across live/arc
     database.close();
     await rm(scanHome, { recursive: true, force: true });
   }
+});
+
+test("exact agentIds retain unbound legacy agents before and after restore without widening the workspace scope", async () => {
+  const row = (id: string, fields: Partial<StoredAgentRecord> = {}): StoredAgentRecord => ({
+    id,
+    provider: "claude",
+    cwd: home,
+    createdAt: NOW,
+    updatedAt: NOW,
+    title: id,
+    lastStatus: "idle",
+    labels: {},
+    ...fields,
+  });
+  const legacy = row("legacy", { archivedAt: NOW });
+  await storage.upsert(legacy);
+  await storage.upsert(row("bound", { workspaceId: "open" }));
+  await storage.upsert(row("hidden-legacy", { internal: true }));
+  await storage.upsert(row("other-legacy"));
+  await storage.upsert(row("busy-legacy"));
+  await storage.upsert(row("background-legacy", { background: true }));
+  const loaded: string[] = [];
+  const dir = new AgentDirectory({
+    storage,
+    manager: { listAgents: () => [], listBusyAgentIds: () => ["busy-legacy", "other-legacy"] },
+    workspaces: workspacesStub([workspace("open", false), workspace("hidden", true)]),
+    projectLive: () => {
+      throw new Error("unexpected live agent");
+    },
+    projectStored: (record, providers) => {
+      loaded.push(record.id);
+      return projectTestStoredAgent(record, { validProviders: providers });
+    },
+    isProviderVisible: () => true,
+    registeredProviders: () => ["claude"],
+  });
+  const ids = (page: Awaited<ReturnType<AgentDirectory["queryAgents"]>>) =>
+    page.entries.map(({ agent }) => agent.id);
+  const exact = { agentIds: ["legacy"] };
+  expect(ids(await dir.queryAgents(exact))).toEqual([]);
+  expect(ids(await dir.queryAgents({ ...exact, includeArchived: true }))).toEqual(["legacy"]);
+  await storage.upsert({ ...legacy, archivedAt: null });
+  expect(ids(await dir.queryAgents(exact))).toEqual(["legacy"]);
+  expect(ids(await dir.queryAgents({ ...exact, workspaceId: "open" }))).toEqual([]);
+  expect(ids(await dir.queryAgents({ ...exact, includeProjectless: false }))).toEqual([]);
+  expect(ids(await dir.queryAgents({ ...exact, labels: { team: "blocked" } }))).toEqual([]);
+  expect(ids(await dir.queryAgents({ ...exact, query: "legacy" }))).toEqual(["legacy"]);
+  expect(ids(await dir.queryAgents({ agentIds: ["background-legacy", "hidden-legacy"] }))).toEqual(
+    [],
+  );
+  const mixed = {
+    agentIds: [" legacy ", "legacy", "bound"],
+    limit: 1,
+    sort: [{ key: "title", direction: "asc" }] as const,
+  };
+  const first = await dir.queryAgents(mixed);
+  expect(first).toMatchObject({ totalCount: 2, hasMore: true });
+  expect(ids(first)).toEqual(["bound"]);
+  const second = await dir.queryAgents({ ...mixed, cursor: first.nextCursor! });
+  expect(second).toMatchObject({ totalCount: 2, hasMore: false });
+  expect(ids(second)).toEqual(["legacy"]);
+  const busy = await dir.queryAgents({
+    agentIds: ["busy-legacy", "bound"],
+    sort: [{ key: "status_priority", direction: "asc" }],
+  });
+  expect(ids(busy).sort()).toEqual(["bound", "busy-legacy"]);
+  expect(busy.totalCount).toBe(2);
+  expect(loaded).not.toContain("other-legacy");
 });
