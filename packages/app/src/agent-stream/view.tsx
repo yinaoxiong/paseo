@@ -55,6 +55,7 @@ import type {
 } from "@getpaseo/protocol/agent-types";
 import type { AgentScreenAgent } from "@/hooks/use-agent-screen-state-machine";
 import { useSessionStore } from "@/stores/session-store";
+import { useWorkspaceDirectory } from "@/stores/session-store-hooks";
 import { useRevealedText } from "@/hooks/use-revealed-text";
 import { buildAbsoluteExplorerPath } from "@/utils/explorer-paths";
 import type { WorkspaceRef } from "@/workspace/ref";
@@ -558,6 +559,7 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
 
     const workspaceId = resolveStreamWorkspaceId({ context, workspace });
     const workspaceRoot = context.cwd?.trim() || "";
+    const fileWorkspaceRoot = useWorkspaceDirectory(resolvedServerId, workspaceId ?? null);
     const agentHistoryPagination = useLoadOlderAgentHistory({
       serverId: resolvedServerId,
       agentId,
@@ -621,7 +623,12 @@ const AgentStreamViewComponent = forwardRef<AgentStreamViewHandle, AgentStreamVi
     );
 
     const handleToolCallOpenFile = useStableEvent((filePath: string) => {
-      handleInlinePathPress({ raw: filePath, path: filePath }, "preferred");
+      if (isActive)
+        void inlinePathOpener.open(
+          { raw: filePath, path: filePath },
+          "preferred",
+          fileWorkspaceRoot,
+        );
     });
 
     const handleForkAssistantTurn: AssistantTurnForkHandler = useStableEvent(

@@ -318,3 +318,53 @@ it.each([
     ).resolves.toMatchObject({ kind: "file", location: { path: expected, lineStart: 7 } });
   },
 );
+
+it.each([
+  ["D:/repo/app", "D:/repo", "/D:/repo/app/package.json", "D:/repo/app/package.json"],
+  ["D:/repo/app", "D:/repo", "D:/repo/app/package.json", "D:/repo/app/package.json"],
+  ["D:\\repo\\app", "D:\\repo", "/D:\\repo\\app\\package.json", "D:/repo/app/package.json"],
+  ["D:/repo/app", null, "/D:/repo/app/package.json", "D:/repo/app/package.json"],
+  ["D:/repo", "D:/repo", "/D:/repo/package.json", "package.json"],
+  ["D:/repo/app", "D:/repo", "/C:/Temp/b.html", "C:/Temp/b.html"],
+  ["D:/repo/app", "D:/repo", "relative.txt", "relative.txt"],
+  ["/repo/app", "/repo", "/D:/repo/app/package.json", "/D:/repo/app/package.json"],
+] as const)(
+  "opens a tool file probed in %s for a file tab rooted at %s from %s",
+  async (cwd, fileRoot, raw, expected) => {
+    const { createInlinePathOpener } = await import("./path-open");
+    const { resolveFilePreviewReadTarget } = await import("@/file-explorer/preview-target");
+    const { resolveWorkspaceFilePaths } = await import("@/workspace/file-open");
+    const opened: string[] = [];
+    const probes: string[] = [];
+    const opener = createInlinePathOpener({
+      workspaceRoot: cwd,
+      resolveRelativeFiles: true,
+      client: {
+        listDirectory: async (_root, file) => {
+          probes.push(file);
+          throw new Error("Not a directory");
+        },
+        getDirectorySuggestions: async () => ({ entries: [], error: null }),
+      },
+      openFile: (location) => opened.push(location.path),
+      openDirectory: () => {
+        throw new Error("Unexpected directory");
+      },
+      openOutsideDirectory: () => {
+        throw new Error("Unexpected outside directory");
+      },
+    });
+    await opener.open({ raw, path: raw }, "preferred", fileRoot);
+    expect(probes).toHaveLength(1);
+    expect(opened).toEqual([expected]);
+    if (expected === "D:/repo/app/package.json") {
+      const target = resolveFilePreviewReadTarget({
+        workspaceRoot: fileRoot ?? "D:/repo",
+        path: opened[0]!,
+      });
+      expect(target).not.toBeNull();
+      const preview = resolveWorkspaceFilePaths({ workspaceRoot: target!.cwd, path: target!.path });
+      expect(preview?.absolutePath).toBe("D:/repo/app/package.json");
+    }
+  },
+);

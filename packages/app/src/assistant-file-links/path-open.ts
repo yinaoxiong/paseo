@@ -115,7 +115,11 @@ export function createInlinePathOpener(input: {
 }) {
   let generation = 0;
   return {
-    async open(target: InlinePathTarget, disposition: OpenFileDisposition) {
+    async open(
+      target: InlinePathTarget,
+      disposition: OpenFileDisposition,
+      fileWorkspaceRoot?: string | null,
+    ) {
       if (input.pendingOpens !== "all") generation += 1;
       const ownGeneration = generation;
       const destination = await resolveInlinePathDestination({
@@ -131,7 +135,20 @@ export function createInlinePathOpener(input: {
       } else if (destination.kind === "outsideDirectory") {
         input.openOutsideDirectory(destination.path);
       } else {
-        input.openFile(destination.location, disposition);
+        // A tool can run in a subdirectory of the workspace that owns the file tab.
+        // Keep its full drive path when the tab would resolve a relative name elsewhere.
+        const drivePath =
+          fileWorkspaceRoot !== undefined &&
+          fileWorkspaceRoot !== input.workspaceRoot &&
+          /^[A-Za-z]:[\\/]/.test(input.workspaceRoot || fileWorkspaceRoot || "")
+            ? /^\/?([A-Za-z]:[\\/].*)$/.exec(target.path.trim())?.[1]
+            : undefined;
+        input.openFile(
+          drivePath
+            ? { ...destination.location, path: drivePath.replace(/\\/g, "/") }
+            : destination.location,
+          disposition,
+        );
       }
     },
     cancel() {
