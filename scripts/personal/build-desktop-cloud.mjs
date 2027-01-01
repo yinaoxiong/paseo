@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import {
   chmodSync,
   closeSync,
@@ -10,11 +9,9 @@ import {
   mkdtempSync,
   openSync,
   readdirSync,
-  readFileSync,
   readSync,
   rmSync,
   statSync,
-  writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -250,14 +247,11 @@ async function main() {
       const tarName = `Paseo-${info.version}-macos-arm64-adhoc.tar.gz`;
       const finalTar = path.join(outputDir, tarName);
       execFileSync("tar", ["-czf", finalTar, "-C", macDir, "Paseo.app"], { stdio: "inherit" });
-      const tarSha = createHash("sha256").update(readFileSync(finalTar)).digest("hex");
-      const finalSha = `${finalTar}.sha256`;
-      writeFileSync(finalSha, `${tarSha}  ${tarName}\n`);
       await writeArtifactManifest(
         outputDir,
         "macos-arm64-adhoc",
         { ...info, signature: "apple-adhoc" },
-        [finalTar, finalSha],
+        [finalTar],
         { codesignVerified: true },
       );
       console.log(`Built and natively codesigned macOS arm64 archive in ${outputDir}`);

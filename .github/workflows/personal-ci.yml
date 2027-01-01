@@ -63,6 +63,7 @@ jobs:
       - name: Build shared dependencies and typecheck workspaces
         run: |
           npm run build:app-deps
+          npm run build --workspace=@getpaseo/server
           npm run typecheck --workspace=@getpaseo/protocol
           npm run typecheck --workspace=@getpaseo/client
           npm run typecheck --workspace=@getpaseo/plugin
@@ -98,8 +99,8 @@ jobs:
           --workspace=@getpaseo/server
           --workspace=@getpaseo/cli
 
-      - name: Build server dependencies
-        run: npm run build:server-deps
+      - name: Build server and CLI packages
+        run: npm run build:server
 
       - name: Run protocol, client, plugin, builtin-plugins, cli unit, and server unit tests
         run: |
@@ -137,8 +138,8 @@ jobs:
           --workspace=@getpaseo/server
           --workspace=@getpaseo/cli
 
-      - name: Build server dependencies
-        run: npm run build:server-deps
+      - name: Build server and CLI packages
+        run: npm run build:server
 
       - name: Run Windows plugin, builtin-plugins, cli unit, and server unit tests
         shell: pwsh

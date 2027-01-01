@@ -1,12 +1,22 @@
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { assertArm64OnlyEntries, parseAndroidArgs, parseBadging } from "./build-android-cloud.mjs";
+import {
+  assertApkUnsigned,
+  assertArm64OnlyEntries,
+  parseAndroidArgs,
+  parseBadging,
+  stripReleaseDebugSigning,
+} from "./build-android-cloud.mjs";
 import { isMachOBinary, parseDesktopArgs, prunePtyArchitectures } from "./build-desktop-cloud.mjs";
+import { personalVersion } from "./build-info.mjs";
 import { resolveNpmRegistry } from "./environment-preferences.mjs";
+import { writeArtifactManifest } from "./manifest.mjs";
 import { repoRoot } from "./repo-paths.mjs";
 import { scoopManifestUpdate } from "./scoop-pr.mjs";
 import { validateNpm } from "./validate-npm.mjs";
@@ -14,7 +24,8 @@ import { atomicJson, portAvailable, processIdentity } from "./verification-resou
 import { verificationStartLine } from "./verification-start.mjs";
 import { windowsArtifactConfig, windowsArtifactNames } from "./windows-artifacts.mjs";
 
-const ts = createRequire(import.meta.url)("typescript");
+const require = createRequire(import.meta.url);
+const ts = require("typescript");
 
 function collectRelativeModuleRefs(filePath, sourceText) {
   const sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true);
@@ -94,20 +105,78 @@ test("runtime npm validation and support modules load cleanly without Docker hel
   assert.ok(existsSync(childPath));
 });
 
-test("build-android-cloud has no container /workspaces path or /usr/local/bin PATH override", () => {
+test("build-android-cloud aligns badging with real app.config.js, strips debug signing, and verifies unsigned APKs", () => {
   const src = readFileSync(path.join(repoRoot, "scripts/personal/build-android-cloud.mjs"), "utf8");
   assert.doesNotMatch(src, /\/workspaces\//);
   assert.doesNotMatch(src, /export PATH=\/usr\/local\/bin/);
   assert.equal(existsSync(path.join(repoRoot, "scripts/personal/android-build-script.mjs")), false);
 
-  const parsed = parseBadging(
-    "package: name='sh.paseo.personal' versionCode='23002002' versionName='0.23.2+personal.2' compileSdkVersion='36'",
+  const appConfigFactory = require("../../packages/app/app.config.js");
+  for (const rev of [2, 5]) {
+    const prevVariant = process.env.APP_VARIANT;
+    const prevRev = process.env.PASEO_PERSONAL_REVISION;
+    process.env.APP_VARIANT = "personal";
+    process.env.PASEO_PERSONAL_REVISION = String(rev);
+    let config;
+    try {
+      config = appConfigFactory({ config: { version: "0.23.2" } });
+    } finally {
+      if (prevVariant === undefined) delete process.env.APP_VARIANT;
+      else process.env.APP_VARIANT = prevVariant;
+      if (prevRev === undefined) delete process.env.PASEO_PERSONAL_REVISION;
+      else process.env.PASEO_PERSONAL_REVISION = prevRev;
+    }
+    const info = personalVersion("0.23.2-personal.2", rev);
+    assert.equal(config.android.package, "sh.paseo.personal");
+    assert.equal(config.version, info.appVersion);
+    assert.equal(config.android.versionCode, info.androidVersionCode);
+    const parsed = parseBadging(
+      `package: name='${config.android.package}' versionCode='${config.android.versionCode}' versionName='${config.version}'`,
+    );
+    assert.equal(parsed.versionName, info.appVersion);
+    assert.equal(parsed.versionCode, info.androidVersionCode);
+  }
+
+  const templateGradle = execFileSync(
+    "tar",
+    [
+      "-xOzf",
+      path.join(repoRoot, "node_modules/expo/template.tgz"),
+      "package/android/app/build.gradle",
+    ],
+    { encoding: "utf8" },
   );
-  assert.deepEqual(parsed, {
-    packageName: "sh.paseo.personal",
-    versionCode: 23002002,
-    versionName: "0.23.2+personal.2",
-  });
+  const cleaned = stripReleaseDebugSigning(templateGradle);
+  assert.match(cleaned, /debug\s*\{\s*signingConfig signingConfigs\.debug/s);
+  const releaseSection = cleaned.slice(cleaned.indexOf("release {"));
+  assert.doesNotMatch(releaseSection.slice(0, releaseSection.indexOf("}")), /\bsigningConfig\b/);
+
+  assert.doesNotThrow(() =>
+    assertApkUnsigned("apksigner", "fake.apk", () => ({
+      status: 1,
+      stdout: "",
+      stderr: "DOES NOT VERIFY\nERROR: No JAR signatures",
+    })),
+  );
+  assert.throws(
+    () =>
+      assertApkUnsigned("apksigner", "signed.apk", () => ({
+        status: 0,
+        stdout: "Verified",
+        stderr: "",
+      })),
+    /valid signature/,
+  );
+  assert.throws(
+    () =>
+      assertApkUnsigned("apksigner", "corrupt.apk", () => ({
+        status: 2,
+        stdout: "",
+        stderr: "Failed to load APK",
+      })),
+    /unsigned APK diagnostic/,
+  );
+
   assert.doesNotThrow(() =>
     assertArm64OnlyEntries(["AndroidManifest.xml", "lib/arm64-v8a/libhermes.so"]),
   );
@@ -121,7 +190,28 @@ test("build-android-cloud has no container /workspaces path or /usr/local/bin PA
   );
 });
 
-test("build-desktop-cloud rejects in-repo output directories and preserves Windows naming", () => {
+test("build-desktop-cloud manifest finalization produces a single .sha256 without EEXIST", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "paseo-mac-manifest-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tarName = "Paseo-0.23.2+personal.2-macos-arm64-adhoc.tar.gz";
+  const tarPath = path.join(dir, tarName);
+  writeFileSync(tarPath, "fixture-macos-archive\n");
+  const manifest = await writeArtifactManifest(
+    dir,
+    "macos-arm64-adhoc",
+    { schemaVersion: 1, version: "0.23.2+personal.2", signature: "apple-adhoc" },
+    [tarPath],
+    { codesignVerified: true },
+  );
+  assert.equal(manifest.assets.length, 1);
+  assert.equal(manifest.assets[0].name, tarName);
+  assert.ok(existsSync(`${tarPath}.sha256`));
+  assert.equal(existsSync(`${tarPath}.sha256.sha256`), false);
+  assert.equal(
+    readFileSync(`${tarPath}.sha256`, "utf8"),
+    `${manifest.assets[0].sha256}  ${tarName}\n`,
+  );
+
   assert.throws(
     () => parseDesktopArgs(["--platform", "windows", "--revision", "2", "--output-dir", repoRoot]),
     /outside the repository/,

@@ -8,13 +8,18 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createBuildInfo, repoRoot } from "./build-info.mjs";
 import { runCliTool } from "./cli-platform.mjs";
 import { writeArtifactManifest } from "./manifest.mjs";
+
+const require = createRequire(import.meta.url);
+const { shipsAndroidReactProfiling } = require("../../packages/app/react-profiling.js");
 
 const REQUIRED_SDK_PACKAGES = [
   { check: "platforms/android-36", pkg: "platforms;android-36" },
@@ -123,6 +128,61 @@ function ensureAndroidSdkComponents(env = process.env) {
   return tools;
 }
 
+export function stripReleaseDebugSigning(gradleSource) {
+  const buildTypesIdx = gradleSource.indexOf("buildTypes {");
+  assert.ok(buildTypesIdx >= 0, "Generated android/app/build.gradle is missing buildTypes block");
+  const releaseMatch = /\brelease\s*\{/.exec(gradleSource.slice(buildTypesIdx));
+  assert.ok(releaseMatch, "Generated android/app/build.gradle is missing release block");
+  const releaseStart = buildTypesIdx + releaseMatch.index;
+  let depth = 0;
+  let releaseEnd = -1;
+  for (let i = releaseStart; i < gradleSource.length; i++) {
+    if (gradleSource[i] === "{") depth++;
+    else if (gradleSource[i] === "}") {
+      depth--;
+      if (depth === 0) {
+        releaseEnd = i + 1;
+        break;
+      }
+    }
+  }
+  assert.ok(releaseEnd > releaseStart, "Unterminated release block in android/app/build.gradle");
+  const releaseBlock = gradleSource.slice(releaseStart, releaseEnd);
+  assert.match(
+    releaseBlock,
+    /^\s*signingConfig\s+signingConfigs\.debug\s*$/m,
+    "Expected Expo debug signingConfig in generated release block",
+  );
+  const cleanedRelease = releaseBlock.replace(
+    /^\s*signingConfig\s+signingConfigs\.debug\s*\r?\n/gm,
+    "",
+  );
+  assert.doesNotMatch(
+    cleanedRelease,
+    /\bsigningConfig\b/,
+    "Unexpected signingConfig remained in release block",
+  );
+  return gradleSource.slice(0, releaseStart) + cleanedRelease + gradleSource.slice(releaseEnd);
+}
+
+export function assertApkUnsigned(apksignerPath, apkPath, runner = spawnSync) {
+  const result = runner(apksignerPath, ["verify", "--verbose", "--print-certs", apkPath], {
+    encoding: "utf8",
+  });
+  if (result.error) throw result.error;
+  assert.notEqual(
+    result.status,
+    0,
+    "Expected an unsigned Phase 1 APK, but apksigner reported a valid signature",
+  );
+  const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
+  assert.match(
+    output,
+    /DOES NOT VERIFY[\s\S]*(?:No JAR signatures|No signers|Not signed)|No JAR signatures|Not signed/i,
+    `Expected unsigned APK diagnostic from apksigner, got: ${output.trim()}`,
+  );
+}
+
 export function parseBadging(text) {
   const pkgMatch = /package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'/.exec(text);
   assert.ok(pkgMatch, "Failed to parse aapt2 package badging");
@@ -177,21 +237,25 @@ async function buildUnsigned(revision, outputDir) {
     ...process.env,
     APP_VARIANT: "personal",
     PASEO_PERSONAL_REVISION: String(revision),
-    PASEO_ANDROID_REACT_PROFILING: "0",
+    PASEO_REACT_PROFILING: "0",
+    PASEO_WATCHDOG_BUILD: "0",
     ANDROID_HOME: tools.sdkRoot,
     ANDROID_SDK_ROOT: tools.sdkRoot,
   };
+  const profilingEnabled = shipsAndroidReactProfiling(buildEnv);
+  assert.equal(profilingEnabled, false, "Release Android build must not enable React profiling");
+
   runCliTool(
     "npm",
     ["exec", "--", "expo", "prebuild", "--platform", "android", "--no-install", "--clean"],
-    {
-      cwd: appDir,
-      env: buildEnv,
-      stdio: "inherit",
-    },
+    { cwd: appDir, env: buildEnv, stdio: "inherit" },
   );
 
   const androidDir = path.join(appDir, "android");
+  const appGradlePath = path.join(androidDir, "app/build.gradle");
+  const cleanedGradle = stripReleaseDebugSigning(readFileSync(appGradlePath, "utf8"));
+  writeFileSync(appGradlePath, cleanedGradle);
+
   execFileSync(
     "./gradlew",
     [
@@ -207,15 +271,14 @@ async function buildUnsigned(revision, outputDir) {
     { cwd: androidDir, env: buildEnv, stdio: "inherit" },
   );
 
-  const releaseOutDir = path.join(androidDir, "app/build/outputs/apk/release");
-  const candidates = ["app-release-unsigned.apk", "app-release.apk"].map((f) =>
-    path.join(releaseOutDir, f),
+  const unsignedApk = path.join(
+    androidDir,
+    "app/build/outputs/apk/release/app-release-unsigned.apk",
   );
-  const builtApk = candidates.find((f) => existsSync(f));
-  assert.ok(builtApk, `Release APK not found in ${releaseOutDir}`);
+  assert.ok(existsSync(unsignedApk), `Expected unsigned APK at ${unsignedApk}`);
 
   const outApk = path.join(outputDir, `paseo-personal-${info.version}-android-arm64-unsigned.apk`);
-  copyFileSync(builtApk, outApk);
+  copyFileSync(unsignedApk, outApk);
 
   const badging = parseBadging(
     execFileSync(tools.aapt2, ["dump", "badging", outApk], {
@@ -224,7 +287,7 @@ async function buildUnsigned(revision, outputDir) {
     }),
   );
   assert.equal(badging.packageName, "sh.paseo.personal", "Unexpected Android package ID");
-  assert.equal(badging.versionName, info.version, "Unexpected Android versionName");
+  assert.equal(badging.versionName, info.appVersion, "Unexpected Android versionName");
   assert.equal(badging.versionCode, info.androidVersionCode, "Unexpected Android versionCode");
 
   const entries = execFileSync("unzip", ["-Z1", outApk], {
@@ -234,13 +297,14 @@ async function buildUnsigned(revision, outputDir) {
     .split(/\r?\n/)
     .filter(Boolean);
   assertArm64OnlyEntries(entries);
+  assertApkUnsigned(tools.apksigner, outApk);
 
   await writeArtifactManifest(
     outputDir,
     "android-arm64",
     { ...info, signature: "unsigned" },
     [outApk],
-    { abi: "arm64-v8a", profilingEnabled: false, aapt2Verified: true },
+    { abi: "arm64-v8a", profilingEnabled, aapt2Verified: true, unsignedVerified: true },
   );
   console.log(`Built and verified unsigned Android arm64 APK in ${outputDir}`);
 }

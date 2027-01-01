@@ -1778,6 +1778,12 @@ test("personal-ci.yml stays read-only, secret-free, pinned to Node 24.21.0, and 
   );
   assert.equal(appBrowserStep?.["working-directory"], "packages/app");
   assert.match(appBrowserStep?.run ?? "", /--project browser --shard=/);
+  const complianceRun = parsed.jobs.compliance.steps.map((s) => String(s.run ?? "")).join("\n");
+  assert.match(complianceRun, /npm run build --workspace=@getpaseo\/server/);
+  for (const jobId of ["server-tests-linux", "server-tests-windows"]) {
+    const jobRun = parsed.jobs[jobId].steps.map((s) => String(s.run ?? "")).join("\n");
+    assert.match(jobRun, /npm run build:server(?!-deps)/, `${jobId} must run npm run build:server`);
+  }
 });
 
 test("personal-release.yml isolates unprivileged Phase 1 builds from protected Phase 2 publish", () => {
@@ -1831,6 +1837,13 @@ test("personal-release.yml isolates unprivileged Phase 1 builds from protected P
     if (typeof step.run === "string") {
       assert.doesNotMatch(step.run, /\$\{\{\s*inputs\./);
       assert.doesNotMatch(step.run, /gh pr merge|--auto/);
+    }
+    if (typeof step.if === "string") {
+      assert.doesNotMatch(
+        step.if,
+        /\bsecrets\./,
+        `publish step "${step.name}" must not reference secrets in step.if`,
+      );
     }
   }
 });

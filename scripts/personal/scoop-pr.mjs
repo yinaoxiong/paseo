@@ -47,7 +47,7 @@ function parseArgs(argv) {
   return args;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function runCli() {
   const args = parseArgs(process.argv.slice(2));
   const scratch = mkdtempSync(path.join(os.tmpdir(), "paseo-scoop-pr-"));
   try {
@@ -68,11 +68,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     );
     if (!changed) {
       console.log("Scoop manifest is already up to date.");
-      process.exit(0);
+      return;
     }
     if (args.dryRun) {
       console.log(JSON.stringify(manifest, null, 4));
-      process.exit(0);
+      return;
     }
     const branch = `automation/paseo-${args.version.replace("+", "-")}`;
     const git = (...gitArgs) =>
@@ -112,4 +112,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  runCli();
 }

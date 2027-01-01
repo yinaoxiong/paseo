@@ -445,10 +445,44 @@ jobs:
           node-version: "24.21.0"
           registry-url: "https://registry.npmjs.org/"
 
+      - name: Install npm 11.21.0 for OIDC dist-tag support
+        run: npm install --global npm@11.21.0
+
       - name: Download Phase 1 artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: ${{ runner.temp }}/publish-in
+
+      - name: Re-verify Phase 1 manifests and asset digests
+        env:
+          IN_DIR: ${{ runner.temp }}/publish-in
+          EXPECTED_SHA: ${{ needs.preflight.outputs.source_sha }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          node - << 'NODE'
+          const assert = require("node:assert/strict");
+          const crypto = require("node:crypto");
+          const fs = require("node:fs");
+          const path = require("node:path");
+          assert.equal(process.env.CURRENT_SHA, process.env.EXPECTED_SHA, "Workflow SHA drifted from preflight");
+          const root = process.env.IN_DIR;
+          for (const rel of [
+            "npm-tarballs/manifest-npm.json",
+            "desktop-windows-x64/manifest-windows-x64.json",
+            "desktop-macos-arm64/manifest-macos-arm64-adhoc.json",
+            "android-arm64-unsigned/manifest-android-arm64.json",
+          ]) {
+            const full = path.join(root, rel);
+            const data = JSON.parse(fs.readFileSync(full, "utf8"));
+            assert.equal(data.sourceSha, process.env.EXPECTED_SHA, `sourceSha mismatch in ${rel}`);
+            for (const asset of data.assets ?? []) {
+              const bytes = fs.readFileSync(path.join(path.dirname(full), asset.name));
+              assert.equal(bytes.length, asset.bytes, `Byte mismatch for ${asset.name}`);
+              assert.equal(crypto.createHash("sha256").update(bytes).digest("hex"), asset.sha256, `Digest mismatch for ${asset.name}`);
+            }
+          }
+          NODE
 
       - name: Sign Android arm64 APK and verify certificate fingerprint
         env:
@@ -496,6 +530,11 @@ jobs:
             npm publish "$tgz" --provenance --access public --tag personal
           done
           for pkg in protocol client plugin server cli; do
+            expected_sri="sha512-$(openssl dgst -sha512 -binary "$IN_DIR/yinaoxiong-paseo-${pkg}-${NPM_VERSION}.tgz" | base64 -w 0)"
+            actual_sri="$(npm view "@yinaoxiong/paseo-${pkg}@${NPM_VERSION}" dist.integrity --registry=https://registry.npmjs.org/)"
+            test "$actual_sri" = "$expected_sri"
+          done
+          for pkg in protocol client plugin server cli; do
             npm dist-tag add "@yinaoxiong/paseo-${pkg}@${NPM_VERSION}" latest
           done
 
@@ -529,7 +568,6 @@ jobs:
             --latest
 
       - name: Create single-file Scoop PR (no auto-merge)
-        if: ${{ secrets.SCOOP_BUCKET_TOKEN != '' }}
         env:
           GH_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
           RELEASE_DIR: ${{ runner.temp }}/release-assets
@@ -537,6 +575,10 @@ jobs:
           NATIVE_VERSION: ${{ needs.preflight.outputs.native_version }}
         run: |
           set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "SCOOP_BUCKET_TOKEN is not configured; skipping Scoop PR creation."
+            exit 0
+          fi
           ZIP_NAME="Paseo-${NATIVE_VERSION}-windows-x64.zip"
           ZIP_SHA="$(sha256sum "$RELEASE_DIR/$ZIP_NAME" | awk '{print $1}')"
           node scripts/personal/scoop-pr.mjs \
