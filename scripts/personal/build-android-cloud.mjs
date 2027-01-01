@@ -73,7 +73,10 @@ export function resolveAndroidTools(env = process.env) {
     const versions = readdirSync(buildToolsParent).sort(compareSemverDesc);
     for (const v of versions) {
       const candidate = path.join(buildToolsParent, v);
-      if (existsSync(path.join(candidate, "aapt2")) && existsSync(path.join(candidate, "apksigner"))) {
+      if (
+        existsSync(path.join(candidate, "aapt2")) &&
+        existsSync(path.join(candidate, "apksigner"))
+      ) {
         buildToolsDir = candidate;
         break;
       }
@@ -136,7 +139,11 @@ export function assertArm64OnlyEntries(entries) {
     const m = /^lib\/([^/]+)\//.exec(entry);
     if (m) abis.add(m[1]);
   }
-  assert.deepEqual([...abis], ["arm64-v8a"], `Expected arm64-v8a only, got: ${[...abis].join(", ")}`);
+  assert.deepEqual(
+    [...abis],
+    ["arm64-v8a"],
+    `Expected arm64-v8a only, got: ${[...abis].join(", ")}`,
+  );
 }
 
 async function buildUnsigned(revision, outputDir) {
@@ -174,11 +181,15 @@ async function buildUnsigned(revision, outputDir) {
     ANDROID_HOME: tools.sdkRoot,
     ANDROID_SDK_ROOT: tools.sdkRoot,
   };
-  runCliTool("npm", ["exec", "--", "expo", "prebuild", "--platform", "android", "--no-install", "--clean"], {
-    cwd: appDir,
-    env: buildEnv,
-    stdio: "inherit",
-  });
+  runCliTool(
+    "npm",
+    ["exec", "--", "expo", "prebuild", "--platform", "android", "--no-install", "--clean"],
+    {
+      cwd: appDir,
+      env: buildEnv,
+      stdio: "inherit",
+    },
+  );
 
   const androidDir = path.join(appDir, "android");
   execFileSync(
@@ -269,9 +280,13 @@ function signApk({ input, output, keystore, passwordEnv, keyPasswordEnv }) {
       ],
       { stdio: "inherit" },
     );
-    const verified = execFileSync(tools.apksigner, ["verify", "--verbose", "--print-certs", output], {
-      encoding: "utf8",
-    });
+    const verified = execFileSync(
+      tools.apksigner,
+      ["verify", "--verbose", "--print-certs", output],
+      {
+        encoding: "utf8",
+      },
+    );
     const digestMatch = /certificate SHA-256 digest:\s*([0-9a-f]{64})/i.exec(verified);
     assert.ok(digestMatch, "apksigner verify did not report certificate SHA-256");
     assert.equal(

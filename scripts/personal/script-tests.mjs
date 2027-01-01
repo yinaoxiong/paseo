@@ -12,10 +12,14 @@ export const scriptTestFiles = Object.freeze([
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const result = spawnSync(process.execPath, ["--test", "--test-concurrency=1", ...scriptTestFiles], {
-    cwd: repoRoot,
-    stdio: "inherit",
-  });
+  const result = spawnSync(
+    process.execPath,
+    ["--test", "--test-concurrency=1", ...scriptTestFiles],
+    {
+      cwd: repoRoot,
+      stdio: "inherit",
+    },
+  );
   if (result.error) throw result.error;
   process.exitCode = result.status ?? 1;
 }

@@ -65,7 +65,6 @@ test("agent-auto-title wires the shared generator and the workspace storage into
   }
 });
 
-
 test("missing private entry points and eager desktop imports fail closed", () => {
   const server = "packages/server/src/server/";
   const tools = server + "agent/tools/paseo-tools.ts";
@@ -155,7 +154,6 @@ test("private exports and protocol additions need production references on the c
     },
   );
 });
-
 
 test("mcp-remote-profiles connects the selector, output and both disconnect guards", () => {
   assertPrivateWiring();

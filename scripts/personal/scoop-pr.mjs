@@ -52,9 +52,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const scratch = mkdtempSync(path.join(os.tmpdir(), "paseo-scoop-pr-"));
   try {
     const repoDir = path.join(scratch, "scoop-bucket");
-    execFileSync("gh", ["repo", "clone", scoopRepository, repoDir, "--", "--depth=1", "--branch=main"], {
-      stdio: "inherit",
-    });
+    execFileSync(
+      "gh",
+      ["repo", "clone", scoopRepository, repoDir, "--", "--depth=1", "--branch=main"],
+      {
+        stdio: "inherit",
+      },
+    );
     const manifestFile = path.join(repoDir, scoopManifestPath);
     const current = JSON.parse(readFileSync(manifestFile, "utf8"));
     const { changed, manifest } = scoopManifestUpdate(
@@ -71,13 +75,18 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       process.exit(0);
     }
     const branch = `automation/paseo-${args.version.replace("+", "-")}`;
-    const git = (...gitArgs) => execFileSync("git", ["-C", repoDir, ...gitArgs], { encoding: "utf8" }).trim();
+    const git = (...gitArgs) =>
+      execFileSync("git", ["-C", repoDir, ...gitArgs], { encoding: "utf8" }).trim();
     git("config", "user.name", "github-actions[bot]");
     git("config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com");
     git("checkout", "-b", branch);
     writeFileSync(manifestFile, JSON.stringify(manifest, null, 4) + "\n");
     const changedFiles = git("diff", "--name-only").split(/\r?\n/).filter(Boolean);
-    assert.deepEqual(changedFiles, [scoopManifestPath], "Scoop PR may only modify bucket/paseo.json");
+    assert.deepEqual(
+      changedFiles,
+      [scoopManifestPath],
+      "Scoop PR may only modify bucket/paseo.json",
+    );
     git("add", scoopManifestPath);
     git("commit", "-m", `chore(paseo): update to ${args.version}`);
     git("push", "origin", branch);

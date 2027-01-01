@@ -136,7 +136,6 @@ export function hostBuildDownloads(environment = process.env) {
   return policy;
 }
 
-
 export function resolvePreferences({
   environment = process.env,
   npmLookup = hostNpmRegistry,

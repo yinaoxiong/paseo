@@ -23,7 +23,11 @@ import { fileURLToPath } from "node:url";
 import { createBuildInfo, repoRoot } from "./build-info.mjs";
 import { runCliTool } from "./cli-platform.mjs";
 import { writeArtifactManifest } from "./manifest.mjs";
-import { archiveWindowsApp, windowsArtifactConfig, windowsArtifactNames } from "./windows-artifacts.mjs";
+import {
+  archiveWindowsApp,
+  windowsArtifactConfig,
+  windowsArtifactNames,
+} from "./windows-artifacts.mjs";
 
 const MACHO_MAGICS = new Set([
   0xfeedface, 0xcefaedfe, 0xfeedfacf, 0xcffaedfe, 0xcafebabe, 0xbebafeca,
@@ -143,7 +147,8 @@ function buildJsInputs() {
 
 async function main() {
   const { platform, revision, outputDir, skipBuild } = parseDesktopArgs(process.argv.slice(2));
-  if (platform === "windows") assert.equal(process.platform, "win32", "Windows build requires win32");
+  if (platform === "windows")
+    assert.equal(process.platform, "win32", "Windows build requires win32");
   if (platform === "macos") assert.equal(process.platform, "darwin", "macOS build requires darwin");
 
   const info = createBuildInfo(revision);

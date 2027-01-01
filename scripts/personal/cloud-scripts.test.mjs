@@ -1,21 +1,54 @@
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { repoRoot } from "./repo-paths.mjs";
-import {
-  assertArm64OnlyEntries,
-  parseAndroidArgs,
-  parseBadging,
-} from "./build-android-cloud.mjs";
+import { assertArm64OnlyEntries, parseAndroidArgs, parseBadging } from "./build-android-cloud.mjs";
 import { isMachOBinary, parseDesktopArgs, prunePtyArchitectures } from "./build-desktop-cloud.mjs";
 import { resolveNpmRegistry } from "./environment-preferences.mjs";
+import { repoRoot } from "./repo-paths.mjs";
 import { scoopManifestUpdate } from "./scoop-pr.mjs";
 import { validateNpm } from "./validate-npm.mjs";
 import { atomicJson, portAvailable, processIdentity } from "./verification-resources.mjs";
 import { verificationStartLine } from "./verification-start.mjs";
 import { windowsArtifactConfig, windowsArtifactNames } from "./windows-artifacts.mjs";
+
+const ts = createRequire(import.meta.url)("typescript");
+
+function collectRelativeModuleRefs(filePath, sourceText) {
+  const sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true);
+  const refs = [];
+  function visit(node) {
+    if (
+      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+      node.moduleSpecifier &&
+      ts.isStringLiteral(node.moduleSpecifier)
+    ) {
+      if (/^\.\.?\//.test(node.moduleSpecifier.text)) refs.push(node.moduleSpecifier.text);
+    } else if (
+      ts.isCallExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      node.arguments.length >= 1 &&
+      ts.isStringLiteral(node.arguments[0])
+    ) {
+      if (/^\.\.?\//.test(node.arguments[0].text)) refs.push(node.arguments[0].text);
+    } else if (
+      ts.isNewExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "URL" &&
+      node.arguments &&
+      node.arguments.length >= 2 &&
+      ts.isStringLiteral(node.arguments[0]) &&
+      node.arguments[1].getText(sf).trim() === "import.meta.url"
+    ) {
+      if (/^\.\.?\//.test(node.arguments[0].text)) refs.push(node.arguments[0].text);
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(sf);
+  return refs;
+}
 
 test("all retained scripts/personal/*.mjs have complete relative import closure and zero legacy Docker refs", () => {
   const personalDir = path.join(repoRoot, "scripts/personal");
@@ -29,12 +62,9 @@ test("all retained scripts/personal/*.mjs have complete relative import closure 
   }
   walk(personalDir);
   assert.ok(files.length > 0);
-  const relPattern = /(?:from\s+|import\s*\(|new URL\(\s*)["'](\.\.?\/[^"']+)["']/g;
   for (const file of files) {
     const src = readFileSync(file, "utf8");
-    for (const match of src.matchAll(relPattern)) {
-      const target = match[1];
-      // Skip dynamic fixture placeholders ending with /
+    for (const target of collectRelativeModuleRefs(file, src)) {
       if (target.endsWith("/")) continue;
       const resolved = path.resolve(path.dirname(file), target);
       assert.ok(

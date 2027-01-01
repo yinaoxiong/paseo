@@ -15,6 +15,7 @@ import { relative as relativePath } from "node:path";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 
+import { parse as parseYaml } from "yaml";
 import { PUBLISH_WORKSPACES } from "./publish-release-packages.mjs";
 
 const repoRoot = new URL("../", import.meta.url);
@@ -28,19 +29,26 @@ const serverTsconfigPath = new URL("packages/server/tsconfig.server.json", repoR
 const desktopPackagePath = new URL("packages/desktop/package.json", repoRoot);
 
 function loadWorkflowYaml(relativeWorkflowPath) {
-  return JSON.parse(
-    execFileSync(
-      "ruby",
-      [
-        "-ryaml",
-        "-rjson",
-        "-e",
-        "puts JSON.generate(YAML.safe_load_file(ARGV[0], aliases: true))",
-        relativeWorkflowPath,
-      ],
-      { cwd: repoRoot, encoding: "utf8" },
-    ),
-  );
+  try {
+    return JSON.parse(
+      execFileSync(
+        "ruby",
+        [
+          "-ryaml",
+          "-rjson",
+          "-e",
+          "puts JSON.generate(YAML.safe_load_file(ARGV[0], aliases: true))",
+          relativeWorkflowPath,
+        ],
+        { cwd: repoRoot, encoding: "utf8" },
+      ),
+    );
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+    return parseYaml(readFileSync(new URL(relativeWorkflowPath, repoRoot), "utf8"), {
+      merge: true,
+    });
+  }
 }
 
 // `optional` marks the jobs behind no check the `main` ruleset requires. ci.yml's

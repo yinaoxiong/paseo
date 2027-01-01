@@ -74,7 +74,6 @@ function checkBindings(read) {
   );
 }
 
-
 export function assertPrivateWiring(
   cwd = repoRoot,
   read = (file) => readFileSync(path.join(cwd, file), "utf8"),

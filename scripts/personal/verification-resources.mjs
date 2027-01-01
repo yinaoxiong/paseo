@@ -235,4 +235,3 @@ export function registerResource(directory, owner, resource) {
   }
   return resource;
 }
-

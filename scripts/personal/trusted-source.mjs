@@ -36,7 +36,7 @@ export function assertTrustedPersonalSource(sha, cwd = root) {
 const reviewedIdentityFiles = {
   "packages/app/app.config.js": "b6b30ead8d417fa40932b1d4d1923de01b6647cb09720813193d48e11ea53902",
   "packages/desktop/electron-builder.personal.cjs":
-    "4ee3e4b253dae6a89feb711bc05f39a43ebe3eb5313aa79e74e3c2a0a8f90da3",
+    "8274ab478bb3530fbc787c87b048929493ac11802a7424fb3150dfdb11968aa3",
 };
 
 function reviewedConfig(sha, cwd, file, description) {
