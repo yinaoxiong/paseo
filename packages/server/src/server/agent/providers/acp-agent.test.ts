@@ -1224,6 +1224,62 @@ describe("ACP selection validity helpers", () => {
   });
 });
 
+test.each(["win32", "linux"])(
+  "keeps ACP file paths native to the %s daemon across updates",
+  (platform) => {
+    const session = createSession();
+    const internals = asInternals<ACPSessionInternals>(session);
+    const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const rawPath = "/D:/repo/a.ts";
+    const filePath = platform === "win32" ? "D:/repo/a.ts" : rawPath;
+    const locations = [{ path: rawPath, line: 8 }, { path: "/tmp/x" }, { path: "/D:relative" }];
+    const cases = [
+      { kind: "search", locations },
+      { kind: "read", locations, rawInput: { path: "/ignored" } },
+      { kind: "read", rawInput: { file: rawPath } },
+      { kind: "edit", rawInput: { filePath: rawPath } },
+      { kind: "delete", locations },
+    ];
+    try {
+      Object.defineProperty(process, "platform", { value: platform });
+      const details = cases.map((start, index) => {
+        const toolCallId = String(index);
+        internals.translateSessionUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId,
+          title: "Tool",
+          status: "in_progress",
+          ...start,
+        } as SessionUpdate);
+        const events = internals.translateSessionUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          status: "completed",
+        });
+        const last = events.at(-1);
+        if (last?.type !== "timeline" || last.item.type !== "tool_call")
+          throw new Error("Expected a tool call");
+        return last.item.detail;
+      });
+      expect(
+        asInternals<{ toolCalls: Map<string, unknown> }>(session).toolCalls.get("0"),
+      ).toMatchObject({
+        locations: [{ path: filePath, line: 8 }, { path: "/tmp/x" }, { path: "/D:relative" }],
+      });
+      expect(locations[0]?.path).toBe(rawPath);
+      expect(details).toMatchObject([
+        { type: "search", filePaths: [filePath, "/tmp/x", "/D:relative"] },
+        { type: "read", filePath },
+        { type: "read", filePath },
+        { type: "edit", filePath },
+        { type: "edit", filePath, newString: "" },
+      ]);
+    } finally {
+      Object.defineProperty(process, "platform", descriptor);
+    }
+  },
+);
+
 describe("ACP search tool details", () => {
   function completedSearchDetail(
     start: Record<string, unknown>,

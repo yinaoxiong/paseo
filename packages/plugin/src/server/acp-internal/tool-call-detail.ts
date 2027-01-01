@@ -13,11 +13,17 @@ interface ToolCallParts {
 
 type KindDetail = (parts: ToolCallParts) => ProviderToolCallDetail;
 
+function normalizeAcpFilePath(value: string): string {
+  return process.platform === "win32" && /^\/[A-Za-z]:[\\/]/.test(value) ? value.slice(1) : value;
+}
+
 const KIND_DETAILS = new Map<string, KindDetail>(
   Object.entries({
     read: ({ call, input, output, text }) => ({
       type: "read",
-      filePath: call.locations[0] ?? string(input, "path", "filePath", "file") ?? call.title,
+      filePath: normalizeAcpFilePath(
+        call.locations[0] ?? string(input, "path", "filePath", "file") ?? call.title,
+      ),
       content: text ?? string(output, "content", "text"),
       offset: number(input, "offset", "line"),
       limit: number(input, "limit"),
@@ -72,8 +78,9 @@ export function standardToolCallDetail(call: AcpToolCallSnapshot): ProviderToolC
 
 function editDetail({ call, input, text }: ToolCallParts): ProviderToolCallDetail {
   const diff = contentDiff(call.content);
-  const filePath =
-    diff?.path ?? string(input, "filePath", "path", "file") ?? call.locations[0] ?? "";
+  const filePath = normalizeAcpFilePath(
+    diff?.path ?? string(input, "filePath", "path", "file") ?? call.locations[0] ?? "",
+  );
   if (call.kind === "delete") {
     return {
       type: "edit",
@@ -103,7 +110,7 @@ function searchDetail({ call, input, output, text }: ToolCallParts): ProviderToo
       call.title,
     toolName: webAction || webResults.length > 0 ? "web_search" : "search",
     content: text ?? string(output, "content", "text"),
-    filePaths: call.locations.length > 0 ? [...call.locations] : undefined,
+    filePaths: call.locations.length > 0 ? call.locations.map(normalizeAcpFilePath) : undefined,
     ...(webResults.length > 0 ? { webResults } : {}),
   };
 }

@@ -7948,6 +7948,63 @@ describe("ACP tool call rows", () => {
     expect(rows.at(-1)?.detail).toEqual(example.detail);
   });
 
+  it.each(["win32", "linux"])(
+    "maps ACP drive paths before transformers and in standard details on %s",
+    async (platform) => {
+      const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+      const file = "/D:/repo/a.ts";
+      const other = "/c:\\Temp\\b.html";
+      const paths = [file, other, "/tmp/a.ts", "/D:relative", "//C:/foo", "C:/clean.ts"];
+      const expected =
+        platform === "win32" ? ["D:/repo/a.ts", "c:\\Temp\\b.html", ...paths.slice(2)] : paths;
+      const received: string[][] = [];
+      try {
+        Object.defineProperty(process, "platform", { value: platform });
+        const rows = await toolRows(
+          [
+            { kind: "search", locations: paths.map((entry) => ({ path: entry })) },
+            { kind: "read", rawInput: { path: file } },
+            {
+              kind: "edit",
+              content: [{ type: "diff", path: file, oldText: "x", newText: "y" }],
+              rawInput: { path: "/wrong" },
+            },
+            { kind: "delete", rawInput: { filePath: file } },
+            { kind: "edit", locations: [{ path: file }] },
+          ].map((update, index) =>
+            Object.assign(
+              {
+                sessionUpdate: "tool_call",
+                toolCallId: String(index),
+                title: "Tool",
+                status: "completed",
+              },
+              update,
+            ),
+          ),
+          [
+            {
+              toolCall: (call) => {
+                received.push([...call.locations]);
+                return call;
+              },
+            },
+          ],
+        );
+        expect(received[0]).toEqual(expected);
+        expect(rows.map((row) => row.detail)).toMatchObject([
+          { type: "search", filePaths: expected },
+          { type: "read", filePath: expected[0] },
+          { type: "edit", filePath: expected[0], oldString: "x", newString: "y" },
+          { type: "edit", filePath: expected[0], newString: "" },
+          { type: "edit", filePath: expected[0] },
+        ]);
+      } finally {
+        Object.defineProperty(process, "platform", descriptor);
+      }
+    },
+  );
+
   it("gives transformers the call's content and the call as it was last presented", async () => {
     const commandFromStart: NonNullable<
       NonNullable<Parameters<typeof runAcpProvider>[0]["transformers"]>[number]["toolCall"]

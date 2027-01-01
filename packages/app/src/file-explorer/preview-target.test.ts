@@ -72,3 +72,20 @@ describe("resolveFilePreviewReadTarget", () => {
     ).toBeNull();
   });
 });
+
+it.each([
+  ["D:/repo", "/D:/repo/a.ts", "D:/repo", "D:/repo/a.ts"],
+  ["D:\\repo", "/d:\\repo\\a.ts", "D:\\repo", "d:\\repo\\a.ts"],
+  ["D:/repo", "/C:/Temp/b.html", "C:/", "C:/Temp/b.html"],
+  ["D:/repo", "/D:/repo2/a.ts", "D:/", "D:/repo2/a.ts"],
+  ["/repo", "/C:/Temp/b.html", "/", "/C:/Temp/b.html"],
+  [undefined, "/C:/Temp/b.html", "/", "/C:/Temp/b.html"],
+  ["D:/repo", "/tmp/a.ts", "/", "/tmp/a.ts"],
+  ["D:/repo", "/C:relative", "/", "/C:relative"],
+  ["D:/repo", "//C:/a.ts", "/", "//C:/a.ts"],
+] as const)(
+  "previews a historical tool path under %s from %s",
+  (workspaceRoot, path, cwd, expected) => {
+    expect(resolveFilePreviewReadTarget({ workspaceRoot, path })).toEqual({ cwd, path: expected });
+  },
+);

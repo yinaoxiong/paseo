@@ -477,13 +477,22 @@ function mapSearchDetail(call: AcpToolCallSnapshot): ProviderToolCallDetail | un
   return { type: "search", toolName: "web_search", query: input.query };
 }
 
+function normalizeAcpFilePath(value: string): string {
+  return process.platform === "win32" && /^\/[A-Za-z]:[\\/]/.test(value) ? value.slice(1) : value;
+}
+
 function mapReadDetail(call: AcpToolCallSnapshot): ProviderToolCallDetail | undefined {
   if (call.kind !== "read") return undefined;
   const input = fileRead.safeParse(call.input).data;
   const filePath = call.locations[0] ?? input?.Path;
   if (!filePath) return undefined;
   const { StartLine: offset, EndLine: end } = input ?? {};
-  return { type: "read", filePath, offset, limit: readLineLimit(offset, end) };
+  return {
+    type: "read",
+    filePath: normalizeAcpFilePath(filePath),
+    offset,
+    limit: readLineLimit(offset, end),
+  };
 }
 
 function mapWrappedMcpCall(

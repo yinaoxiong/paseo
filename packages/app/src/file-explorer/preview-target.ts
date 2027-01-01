@@ -20,6 +20,12 @@ function normalizeForPathComparison(value: string): string {
   return normalized;
 }
 
+function normalizeWindowsPreviewPath(value: string, workspaceRoot?: string): string {
+  return /^[A-Za-z]:[\\/]/.test(workspaceRoot ?? "") && /^\/[A-Za-z]:[\\/]/.test(value)
+    ? value.slice(1)
+    : value;
+}
+
 function isPathWithinRoot(candidatePath: string, rootPath: string): boolean {
   const candidate = normalizeForPathComparison(candidatePath);
   const root = normalizeForPathComparison(rootPath);
@@ -61,7 +67,8 @@ export function resolveFilePreviewReadTarget(input: {
   path: string;
   workspaceRoot?: string;
 }): FilePreviewReadTarget | null {
-  const previewPath = input.path.trim();
+  const workspaceRoot = input.workspaceRoot?.trim();
+  const previewPath = normalizeWindowsPreviewPath(input.path.trim(), workspaceRoot);
   if (!previewPath) {
     return null;
   }
@@ -73,7 +80,6 @@ export function resolveFilePreviewReadTarget(input: {
     };
   }
 
-  const workspaceRoot = input.workspaceRoot?.trim();
   if (!isAbsolutePath(previewPath)) {
     if (!workspaceRoot || !isAbsolutePath(workspaceRoot)) {
       return null;

@@ -300,3 +300,21 @@ it("keeps resolved file paths and independent terminal clicks until cancellation
   await last;
   expect(opened).toHaveLength(2);
 });
+
+it.each([
+  ["D:/repo", "/D:/repo/a.ts", "a.ts"],
+  ["D:/repo", "/C:/Temp/b.html", "C:/Temp/b.html"],
+  ["/repo", "/C:/Temp/b.html", "/C:/Temp/b.html"],
+])(
+  "opens a historical tool path under %s from %s with its line",
+  async (workspaceRoot, raw, expected) => {
+    const { resolveInlinePathDestination } = await import("./path-open");
+    await expect(
+      resolveInlinePathDestination({
+        target: { raw, path: raw, lineStart: 7 },
+        workspaceRoot,
+        client: null,
+      }),
+    ).resolves.toMatchObject({ kind: "file", location: { path: expected, lineStart: 7 } });
+  },
+);

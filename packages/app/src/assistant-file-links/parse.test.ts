@@ -711,3 +711,13 @@ describe("opaque external URI schemes vs file:line references", () => {
     });
   });
 });
+
+it.each([
+  ["D:\\repo", "/D:/repo/a.ts", ".", "a.ts"],
+  ["d:/repo", "/D:\\repo\\src\\a.ts", "src", "src/a.ts"],
+  ["D:/repo", "/C:/Temp/b.html", "C:/Temp", "C:/Temp/b.html"],
+  ["/repo", "/C:/Temp/b.html", "/C:/Temp", "/C:/Temp/b.html"],
+  ["D:/repo", "/tmp/a.ts", "/tmp", "/tmp/a.ts"],
+])("normalizes a historical tool path under %s from %s", (cwd, path, directory, file) => {
+  expect(normalizeInlinePathTarget(path, cwd)).toEqual({ directory, file });
+});

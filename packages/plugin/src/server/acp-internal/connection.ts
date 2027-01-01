@@ -3297,6 +3297,10 @@ function ownConnectorStream(source: Stream): {
   };
 }
 
+function normalizeAcpFilePath(value: string): string {
+  return process.platform === "win32" && /^\/[A-Za-z]:[\\/]/.test(value) ? value.slice(1) : value;
+}
+
 function mergeToolCallSnapshot(
   update: ToolCall | ToolCallUpdate,
   current: AcpToolCallSnapshot | undefined,
@@ -3313,7 +3317,10 @@ function mergeToolCallSnapshot(
     status: firstDefined(update.status, current?.status, "pending") ?? "pending",
     input: jsonValue(firstDefined(update.rawInput, current?.input, null)),
     output: jsonValue(firstDefined(update.rawOutput, current?.output, null)),
-    locations: update.locations?.map((location) => location.path) ?? current?.locations ?? [],
+    locations:
+      update.locations?.map((location) => normalizeAcpFilePath(location.path)) ??
+      current?.locations ??
+      [],
     content: update.content === undefined ? current?.content : jsonValue(update.content),
   };
 }

@@ -540,7 +540,7 @@ export function normalizeInlinePathTarget(
     return null;
   }
 
-  let normalized = normalizedInput;
+  let normalized = normalizeWindowsLinkPath(normalizedInput, cwd);
   const cwdRelative = resolvePathAgainstCwd(normalized, cwd);
   if (cwdRelative) {
     normalized = cwdRelative;

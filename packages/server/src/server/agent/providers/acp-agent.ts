@@ -4720,6 +4720,15 @@ function readToolIdentity({
   return { ...(name ? { name } : {}), ...(mcp ? { mcp } : {}) };
 }
 
+function normalizeAcpFilePath(value: string): string {
+  return process.platform === "win32" && /^\/[A-Za-z]:[\\/]/.test(value) ? value.slice(1) : value;
+}
+
+function normalizeAcpLocation(location: ToolCallLocation): ToolCallLocation {
+  const filePath = normalizeAcpFilePath(location.path);
+  return filePath === location.path ? location : { ...location, path: filePath };
+}
+
 function mergeToolSnapshot({
   toolCallId,
   update,
@@ -4738,7 +4747,11 @@ function mergeToolSnapshot({
     kind: update.kind ?? previous?.kind ?? null,
     status: update.status ?? previous?.status ?? null,
     content: coalesceDefined(update.content, previous?.content, null),
-    locations: coalesceDefined(update.locations, previous?.locations, null),
+    locations: coalesceDefined(
+      update.locations ? update.locations.map(normalizeAcpLocation) : update.locations,
+      previous?.locations,
+      null,
+    ),
     rawInput: update.rawInput !== undefined ? update.rawInput : previous?.rawInput,
     rawOutput: update.rawOutput !== undefined ? update.rawOutput : previous?.rawOutput,
   };
@@ -4865,7 +4878,9 @@ function buildReadToolDetail(context: MapToolDetailContext): ToolCallDetail {
   const { snapshot, firstLocation, textContent, rawInput, rawOutput } = context;
   return {
     type: "read",
-    filePath: firstLocation ?? readString(rawInput, ["path", "filePath", "file"]) ?? snapshot.title,
+    filePath: normalizeAcpFilePath(
+      firstLocation ?? readString(rawInput, ["path", "filePath", "file"]) ?? snapshot.title,
+    ),
     content: textContent ?? readString(rawOutput, ["content", "text"]),
     offset: readNumber(rawInput, ["offset", "line"]),
     limit: readNumber(rawInput, ["limit"]),
@@ -4876,7 +4891,9 @@ function buildEditToolDetail(context: MapToolDetailContext): ToolCallDetail {
   const { snapshot, firstLocation, textContent, diffContent, rawInput } = context;
   return {
     type: "edit",
-    filePath: firstLocation ?? readString(rawInput, ["path", "filePath", "file"]) ?? snapshot.title,
+    filePath: normalizeAcpFilePath(
+      firstLocation ?? readString(rawInput, ["path", "filePath", "file"]) ?? snapshot.title,
+    ),
     oldString: diffContent?.oldText ?? readString(rawInput, ["oldText", "oldString"]),
     newString:
       snapshot.kind === "delete"
@@ -4899,7 +4916,7 @@ function buildSearchAcpToolDetail(context: MapToolDetailContext): ToolCallDetail
       snapshot.title,
     toolName: webAction || webResults.length > 0 ? "web_search" : "search",
     content: textContent ?? readString(rawOutput, ["content", "text"]),
-    filePaths: snapshot.locations?.map((location) => location.path),
+    filePaths: snapshot.locations?.map((location) => normalizeAcpFilePath(location.path)),
     ...(webResults.length > 0 ? { webResults } : {}),
   };
 }

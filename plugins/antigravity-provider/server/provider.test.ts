@@ -7056,3 +7056,36 @@ it("steers one turn twice without cancelling its running tool", async () => {
     await connection.close();
   }
 });
+
+it.each(["win32", "linux"])("maps Antigravity read locations and Path on %s", (platform) => {
+  const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+  try {
+    Object.defineProperty(process, "platform", { value: platform });
+    for (const { locations, windowsPath } of [
+      { locations: ["/D:/repo/a.ts"], windowsPath: "D:/repo/a.ts" },
+      { locations: [], windowsPath: "C:/Temp/b.html" },
+      { locations: ["/var/log/a"], windowsPath: "/var/log/a" },
+      { locations: ["/D:relative"], windowsPath: "/D:relative" },
+    ]) {
+      const input = { Path: "/C:/Temp/b.html", StartLine: 2, EndLine: 4 };
+      const call = mapToolCall(
+        {
+          id: "read",
+          name: "read_file",
+          kind: "read",
+          title: "Read",
+          status: "completed",
+          input,
+          locations,
+          output: null,
+        },
+        { sessionId: "native" },
+      );
+      const expected = locations[0] ?? input.Path;
+      const filePath = platform === "win32" ? windowsPath : expected;
+      expect(call.detail).toEqual({ type: "read", filePath, offset: 2, limit: 3 });
+    }
+  } finally {
+    Object.defineProperty(process, "platform", descriptor);
+  }
+});
