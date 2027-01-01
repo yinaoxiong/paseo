@@ -156,6 +156,7 @@ export interface AgentQueryRow {
 }
 
 export interface AgentQueryFilter {
+  agentIds?: readonly string[];
   workspaceIds?: readonly string[];
   excludeWorkspaceIds?: readonly string[];
   archived: "exclude" | "include" | "only";
@@ -618,13 +619,26 @@ function appendSetFilterConditions(
 function buildAgentQueryWhere(
   filter: AgentQueryFilter,
 ): { empty: true } | { empty: false; conditions: string[]; params: SqlValue[] } {
-  if (filter.workspaceIds?.length === 0 || filter.allowedProviders?.length === 0) {
+  if (
+    filter.agentIds?.length === 0 ||
+    filter.workspaceIds?.length === 0 ||
+    filter.allowedProviders?.length === 0
+  ) {
     return { empty: true };
   }
 
   const conditions = ["internal = 0"];
   const params: SqlValue[] = [];
 
+  if (filter.agentIds !== undefined) {
+    if (filter.agentIds.length === 1) {
+      conditions.push("id = ?");
+      params.push(filter.agentIds[0]!);
+    } else {
+      conditions.push("id IN (SELECT value FROM json_each(?))");
+      params.push(JSON.stringify(filter.agentIds));
+    }
+  }
   appendWorkspaceConditions(filter, conditions, params);
   if (filter.archived === "exclude") {
     conditions.push("archived_at IS NULL");

@@ -51,6 +51,49 @@ describe("ScheduleStore", () => {
     expect(listed).toEqual([created]);
   });
 
+  test("loads old option aliases without a write and emits canonical JSON on update", async () => {
+    const id = "legacy";
+    const file = join(tempDir, `${id}.json`);
+    const original = JSON.stringify({
+      id,
+      name: null,
+      prompt: "check",
+      cadence: { type: "every", everyMs: 60_000 },
+      target: {
+        type: "new-agent",
+        config: {
+          provider: "claude",
+          cwd: tempDir,
+          featureValues: { fast: true, count: 0 },
+          providerOptions: { fast: false },
+        },
+      },
+      status: "active",
+      createdAt: "2026-01-01",
+      updatedAt: "2026-01-01",
+      nextRunAt: null,
+      lastRunAt: null,
+      pausedAt: null,
+      expiresAt: null,
+      maxRuns: null,
+      runs: [],
+    });
+    await writeFile(file, original);
+    const loaded = await store.get(id);
+    expect(loaded?.target).toEqual({
+      type: "new-agent",
+      config: { provider: "claude", cwd: tempDir, providerOptions: { fast: false, count: 0 } },
+    });
+    expect(await readFile(file, "utf8")).toBe(original);
+    await store.update(id, (schedule) => ({ ...schedule, prompt: "next" }));
+    const saved = JSON.parse(await readFile(file, "utf8"));
+    expect(saved.target.config).toEqual({
+      provider: "claude",
+      cwd: tempDir,
+      providerOptions: { fast: false, count: 0 },
+    });
+  });
+
   test("reports an invalid schedule file once during initial load and lists the rest", async () => {
     const created = await store.create({
       name: "Morning summary",

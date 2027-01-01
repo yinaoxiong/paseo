@@ -392,7 +392,8 @@ async function resolveResumePurpose(
   cwd: string,
 ): Promise<AgentResumePurpose> {
   if (!record) return requested ?? "interactive";
-  if (record.archivedAt) return "history";
+  if (record.archivedAt || (record.pendingNativeRestore && requested === "history"))
+    return "history";
   if (requested !== "history") return "interactive";
   try {
     await stat(cwd);
@@ -1007,6 +1008,8 @@ interface StreamEventDispatch {
 }
 
 interface ManagedAgentBase {
+  /** A retained history reader is promoted only by a later explicit prompt. */
+  resumePurpose?: AgentResumeSessionOptions["purpose"];
   id: string;
   provider: AgentProvider;
   cwd: string;
@@ -1296,6 +1299,19 @@ function agentEntityData(source?: { labels?: Record<string, string>; metadata?: 
   return { labels: source?.labels ?? {}, metadata: source?.metadata ?? {} };
 }
 
+function resumeLaunchMetadata(
+  record: StoredAgentRecord | null,
+  options: ResumeAgentOptions | undefined,
+  fallbackTitle: AgentSessionConfig["title"],
+) {
+  return {
+    title: record?.title ?? fallbackTitle ?? null,
+    background: options?.background,
+    ...agentEntityData(record ?? options),
+    approveProjectResources: options?.approveProjectResources === true,
+  };
+}
+
 // PASEO_WORKSPACE_ID lets an agent rename or archive its own workspace; several workspaces can
 // share one cwd, so the agent can't work it out from PASEO_AGENT_CWD.
 function agentIdentityEnv({
@@ -1548,8 +1564,13 @@ function buildSwitchTargetSessionConfig(
 function buildInitialRegisterPersistOptions(
   title: string | null,
   previousSessions: AgentPersistenceHandle[] | undefined,
+  imported?: boolean,
 ): SnapshotOverrides {
-  return previousSessions !== undefined ? { title, previousSessions } : { title };
+  return {
+    title,
+    ...(previousSessions !== undefined ? { previousSessions } : {}),
+    ...(imported ? { imported: true } : {}),
+  };
 }
 
 function extractSwitchSourceFromLive(
@@ -3064,6 +3085,14 @@ export class AgentManager {
     );
   }
 
+  private async applyCreateProviderOptions(
+    client: AgentClient,
+    storedConfig: AgentSessionConfig,
+  ): Promise<void> {
+    if (!client.resolveCreateProviderOptions) return;
+    storedConfig.providerOptions = await client.resolveCreateProviderOptions(storedConfig);
+  }
+
   private async createAgentSession(
     config: AgentSessionConfig,
     resolvedAgentId: string,
@@ -3107,6 +3136,7 @@ export class AgentManager {
     const client = await this.requireAvailableClient({
       provider: storedConfig.provider,
     });
+    await this.applyCreateProviderOptions(client, storedConfig);
     this.paseoToolPolicies.set(resolvedAgentId, paseoToolPolicy);
     const { launchContext, toolSupport } = await this.buildLaunchContext(
       resolvedAgentId,
@@ -3334,10 +3364,7 @@ export class AgentManager {
         reason: "resume",
         purpose,
         workspaceId,
-        title: record?.title ?? mergedConfig.title ?? null,
-        background: options?.background,
-        ...agentEntityData(record ?? options),
-        approveProjectResources: options?.approveProjectResources === true,
+        ...resumeLaunchMetadata(record, options, mergedConfig.title),
         internal: isInternalResume(storedConfig, record, options),
         caller: options?.caller,
       },
@@ -3348,6 +3375,9 @@ export class AgentManager {
       toolSupport,
     );
     const launchedOptions = this.launchOptionsFor({ client, own: storedConfig.providerOptions });
+    if (record && purpose === "interactive") {
+      await this.reconcileNativeArchive(record, handle, storedConfig.cwd);
+    }
     const session = await client.resumeSession(
       resumeHandle,
       providerLaunchConfig,
@@ -3381,6 +3411,8 @@ export class AgentManager {
       // A history read can need an interactive runtime when the working directory still exists.
       // Its status must still reflect the read, which does not start a turn.
       publishWhenReady: requestedPurpose === "history",
+
+      resumePurpose: purpose,
     });
     this.syncAgentMcpTokenAfterLaunch(resolvedAgentId, providerLaunchConfig);
     return await this.settleStoredRewind(registered);
@@ -3468,6 +3500,7 @@ export class AgentManager {
         sessionMetrics: imported.sessionMetrics,
         persistence: imported.persistence,
         initialTitle,
+        imported: true,
         publishWhenReady: true,
       });
       this.syncAgentMcpTokenAfterLaunch(resolvedAgentId, providerLaunchConfig);
@@ -4117,9 +4150,13 @@ export class AgentManager {
 
       this.paseoToolPolicies.set(agentId, paseoToolPolicy);
       const launchedOptions = this.launchOptionsFor({ client, own: storedConfig.providerOptions });
-      session = handle
-        ? await client.resumeSession(handle, providerLaunchConfig, launchContext)
-        : await client.createSession(providerLaunchConfig, launchContext);
+      session = await this.reopenProviderSession(
+        client,
+        handle,
+        providerLaunchConfig,
+        launchContext,
+        existing.resumePurpose === "history" ? agentId : undefined,
+      );
       await this.requireExternalMcpSupport(session, providerLaunchConfig, launchContext);
       this.assertVoiceSpeakSupportIfRequired(session, providerLaunchConfig, launchContext, options);
       this.assertAcceptingAgentRegistrations();
@@ -5156,6 +5193,7 @@ export class AgentManager {
     }
     this.storeOptionsPatch({ agent, patch: { ...patch, ...ended } });
     this.updateEffectiveOptions({ agent, sent, reported: ended });
+    this.refreshSessionPersistence(agent);
   }
 
   private async applyAsleepAgentConfigUnlocked(input: {
@@ -5303,6 +5341,30 @@ export class AgentManager {
       if (error instanceof MalformedLegacyOptionError) return own;
       throw error;
     }
+  }
+
+  // Top-level operation only. updateAgentMetadata already holds this lane when calling setTitle.
+  async setTitleIfUnchanged(
+    agentId: string,
+    expectedTitle: string | null,
+    title: string,
+  ): Promise<boolean> {
+    return this.runLifecycleMutation(agentId, async () => {
+      const updated = await this.requireRegistry().setTitleIfUnchanged(
+        agentId,
+        expectedTitle,
+        title,
+      );
+      if (!updated) return false;
+      const live = this.agents.get(agentId);
+      if (live) {
+        this.touchUpdatedAt(live);
+        this.emitState(live, { persist: "changes" });
+      } else {
+        this.dispatchStoredAgentUpdated(updated);
+      }
+      return true;
+    });
   }
 
   async setTitle(agentId: string, title: string): Promise<void> {
@@ -5586,9 +5648,46 @@ export class AgentManager {
     return nextRecord;
   }
 
+  async unarchiveAgent(
+    agentId: string,
+    beforeRestore?: (record: StoredAgentRecord) => Promise<void>,
+  ): Promise<{ agentId: string; archivedAt: string | null; changed: boolean }> {
+    return this.runLifecycleMutation(agentId, async () => {
+      const registry = this.requireRegistry();
+      const record = await registry.get(agentId);
+      if (!record || record.internal) throw new Error(`Agent not found: ${agentId}`);
+      if (!record.archivedAt) return { agentId, archivedAt: null, changed: false };
+      // Preconditions must be checked after earlier lifecycle mutations settle.
+      await beforeRestore?.(record);
+
+      // This clears only Paseo metadata. Native restore belongs to a subsequent
+      // interactive resume, which may launch a provider process.
+      const pendingNativeRestore =
+        (record.persistence && this.clients.get(record.provider)?.unarchiveNativeSession) ||
+        record.previousSessions?.some(
+          ({ provider }) => this.clients.get(provider)?.unarchiveNativeSession,
+        )
+          ? true
+          : undefined;
+      const restored = { ...record, archivedAt: null, pendingNativeRestore };
+      await registry.upsert(restored);
+      const live = this.agents.get(agentId);
+      if (live) this.emitState(live, { persist: "changes" });
+      else this.dispatchStoredAgentUpdated(restored);
+      return { agentId, archivedAt: null, changed: true };
+    });
+  }
+
+  async prepareAgentForPrompt(agentId: string): Promise<void> {
+    const agent = this.agents.get(agentId);
+    if (agent?.session && this.historySessions.has(agent.session)) {
+      await this.ensureInteractiveSession(agentId);
+    }
+  }
+
   async unarchiveSnapshot(
     agentId: string,
-    updates?: { workspaceId?: string; labels?: AgentLabelPatch },
+    updates?: { workspaceId?: string; labels?: AgentLabelPatch; imported?: true },
   ): Promise<boolean> {
     return this.runLifecycleMutation(agentId, () =>
       this.unarchiveSnapshotUnlocked(agentId, updates),
@@ -5597,7 +5696,7 @@ export class AgentManager {
 
   private async unarchiveSnapshotUnlocked(
     agentId: string,
-    updates?: { workspaceId?: string; labels?: AgentLabelPatch },
+    updates?: { workspaceId?: string; labels?: AgentLabelPatch; imported?: true },
   ): Promise<boolean> {
     const registry = this.requireRegistry();
     const record = await registry.get(agentId);
@@ -5620,10 +5719,12 @@ export class AgentManager {
       nextRecord = {
         ...record,
         ...(updates?.workspaceId ? { workspaceId: updates.workspaceId } : {}),
+        ...(updates?.imported ? { imported: true } : {}),
         ...(updates?.labels ? { labels: applyRecordPatch(record.labels, updates.labels) } : {}),
         archivedAt: null,
         updatedAt: new Date().toISOString(),
       };
+      delete nextRecord.pendingNativeRestore;
       await registry.upsert(nextRecord);
     } catch (error) {
       if (closedAgent) {
@@ -7909,7 +8010,9 @@ export class AgentManager {
        */
       launchedOptions: ProviderOptions;
       restoring?: boolean;
+      resumePurpose?: AgentResumeSessionOptions["purpose"];
       initialTitle?: string | null;
+      imported?: boolean;
       previousSessions?: AgentPersistenceHandle[];
       publishWhenReady?: boolean;
       workspaceId?: string;
@@ -7983,7 +8086,11 @@ export class AgentManager {
       this.assertAgentRegistrationActive(managed);
       await this.persistSnapshot(
         managed,
-        buildInitialRegisterPersistOptions(initialPersistedTitle, options?.previousSessions),
+        buildInitialRegisterPersistOptions(
+          initialPersistedTitle,
+          options?.previousSessions,
+          options?.imported,
+        ),
       );
       this.assertAgentRegistrationActive(managed);
       if (!options?.publishWhenReady) {
@@ -8246,10 +8353,12 @@ export class AgentManager {
           workspaceId?: string;
           owner?: AgentOwner;
           launchEnv?: Record<string, string>;
+          resumePurpose?: AgentResumeSessionOptions["purpose"];
         }
       | undefined;
   }): ActiveManagedAgent {
-    const { resolvedAgentId, session, config, effectiveOptions, now, options = {} } = params;
+    const { resolvedAgentId, session, config, effectiveOptions, now } = params;
+    const options = params.options ?? {};
     return {
       id: resolvedAgentId,
       provider: config.provider,
@@ -8258,6 +8367,7 @@ export class AgentManager {
       owner: options.owner,
       launchEnv: options.launchEnv,
       session,
+      resumePurpose: options.resumePurpose ?? "interactive",
       capabilities: { ...session.capabilities },
       capabilitiesLoaded: false,
       config,
@@ -9088,6 +9198,7 @@ export class AgentManager {
     return event;
   }
 
+  // oxlint-disable-next-line complexity -- dispatches all protocol stream event variants
   private dispatchStreamEventByType(params: StreamEventDispatch): Promise<void> | undefined {
     const { agent, event, options, isForegroundEvent, eventTurnId, terminalDisposition, flags } =
       params;
@@ -9108,7 +9219,7 @@ export class AgentManager {
       case "mode_changed":
         this.onStreamModeChanged(agent, event, flags);
         return undefined;
-      case "model_changed":
+      case "controls_changed":
         agent.runtimeInfo = event.runtimeInfo;
         agent.config.model = event.runtimeInfo.model ?? agent.config.model;
         if (!agent.persistence && event.runtimeInfo.sessionId) {
@@ -9118,8 +9229,14 @@ export class AgentManager {
           );
         }
         this.applyObservedMode(agent, event.runtimeInfo.modeId ?? agent.currentModeId);
+
+        this.refreshSessionPersistence(agent);
         flags.shouldDispatchEvent = false;
+        flags.shouldNotifyWaiters = false;
         this.emitState(agent);
+        return undefined;
+      case "model_changed":
+        this.onStreamModelChanged(agent, event.runtimeInfo, flags);
         return undefined;
       case "thinking_option_changed":
         this.onStreamThinkingOptionChanged({ agent, event, flags });
@@ -9166,6 +9283,24 @@ export class AgentManager {
       default:
         return undefined;
     }
+  }
+
+  private onStreamModelChanged(
+    agent: ActiveManagedAgent,
+    runtimeInfo: AgentRuntimeInfo,
+    flags: StreamEventFlags,
+  ): void {
+    agent.runtimeInfo = runtimeInfo;
+    agent.config.model = runtimeInfo.model ?? agent.config.model;
+    if (!agent.persistence && runtimeInfo.sessionId) {
+      agent.persistence = normalizePersistenceForConfig(
+        { provider: agent.provider, sessionId: runtimeInfo.sessionId },
+        agent.config,
+      );
+    }
+    this.applyObservedMode(agent, runtimeInfo.modeId ?? agent.currentModeId);
+    flags.shouldDispatchEvent = false;
+    this.emitState(agent);
   }
 
   private onStreamThreadStarted(agent: ActiveManagedAgent): void {
@@ -10572,7 +10707,46 @@ export class AgentManager {
     return client;
   }
 
-  /** Archives or restores every native session the chat used, including those from before provider switches. */
+  private async reopenProviderSession(
+    client: AgentClient,
+    handle: AgentPersistenceHandle | null | undefined,
+    config: AgentSessionConfig,
+    context: AgentLaunchContext,
+    historyAgentId?: string,
+  ): Promise<AgentSession> {
+    if (!handle) return client.createSession(config, context);
+    if (historyAgentId)
+      await this.reconcileNativeArchive(
+        await this.registry?.get(historyAgentId),
+        handle,
+        config.cwd,
+      );
+    return client.resumeSession(handle, config, context);
+  }
+
+  private async reconcileNativeArchive(
+    record: StoredAgentRecord | null | undefined,
+    handle: AgentPersistenceHandle,
+    cwd: string,
+  ): Promise<void> {
+    // The lifecycle lane serializes restore with archive and resume. Keep the marker on failure.
+    if (!record?.pendingNativeRestore) return;
+    await this.syncNativeArchiveState(
+      {
+        ...record,
+        persistence: {
+          ...handle,
+          metadata: { ...handle.metadata, cwd: handle.metadata?.cwd ?? cwd },
+        },
+      },
+      "restore",
+    );
+    const restored = { ...record };
+    delete restored.pendingNativeRestore;
+    await this.requireRegistry().upsert(restored);
+  }
+
+  /** Archives or restores the native sessions used before and after provider switches. */
   private async syncNativeArchiveState(
     record: Pick<StoredAgentRecord, "provider" | "persistence" | "previousSessions">,
     state: "archive" | "restore",

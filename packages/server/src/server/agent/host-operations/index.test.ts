@@ -1825,3 +1825,794 @@ test("remote getActivity matches local totalCount/header parity and falls back c
   expect(legacyFull.updateCount).toBe(250);
   expect(legacyFull.content.split("\n")[0]).toBe("Showing all 250 activities");
 });
+
+function routedProfiles(receive: Parameters<typeof remoteRoute>[1], usageSources = true) {
+  const hosts = createToolHosts(
+    {
+      list: async () => {
+        throw new Error("Unexpected directory lookup");
+      },
+      openRoute: remoteRoute({ usageSources }, receive),
+    },
+    ["daemon.read"],
+  );
+  return hosts.use("srv_remote", (client) =>
+    resolverFor(client, null).use("srv_remote", (host) => host.listProfiles({}, {} as never)),
+  );
+}
+
+const destinationProfile = {
+  id: "p",
+  name: "Remote",
+  provider: "codex",
+  options: { speed: "fast" },
+};
+function profileConfig(requestId: unknown, overrides: Record<string, unknown> = {}) {
+  return {
+    type: "get_daemon_config_response",
+    payload: {
+      requestId,
+      config: {
+        mcp: { injectIntoAgents: true },
+        agentProfiles: [destinationProfile],
+        ...overrides,
+      },
+    },
+  };
+}
+
+test("remote profiles share compact usage by provider and base, preserve options and stop at cycles", async () => {
+  const custom = { id: "custom", name: "Custom", provider: "work" };
+  const cyclic = { id: "cycle", name: "Cycle", provider: "left" };
+  const response = await routedProfiles(({ type, requestId }, reply) => {
+    if (type === "get_daemon_config_request") {
+      reply(
+        profileConfig(requestId, {
+          agentProfiles: [destinationProfile, custom, cyclic],
+          providers: {
+            work: { extends: "alias" },
+            alias: { extends: "codex" },
+            left: { extends: "right" },
+            right: { extends: "left" },
+          },
+        }),
+      );
+    }
+    if (type === "usage.list_reports.request") {
+      for (const sourceId of ["codex", "work", "right", "unrelated"]) {
+        reply({
+          type: "usage.list_reports.update",
+          payload: {
+            requestId,
+            report: {
+              id: sourceId + ":1",
+              sourceId,
+              sourceLabel: sourceId,
+              account: { label: "Team" },
+              fetchedAt: "now",
+              report: {
+                status: "available",
+                windows: [{ id: "a", label: "Week", usedPct: 50, shortLabel: "W" }],
+              },
+            },
+          },
+        });
+      }
+      reply({ type: "usage.list_reports.response", payload: { requestId, error: null } });
+    }
+  });
+  const compact = (sourceId: string) => ({
+    sourceId,
+    sourceLabel: sourceId,
+    account: "Team",
+    fetchedAt: "now",
+    status: "available",
+    windows: [{ id: "a", label: "Week", usedPct: 50 }],
+  });
+  expect(response.structuredContent).toEqual({
+    profiles: [
+      {
+        ...destinationProfile,
+        featureValues: destinationProfile.options,
+        usageReportIds: ["codex:1"],
+      },
+      { ...custom, usageReportIds: ["codex:1", "work:1"] },
+      cyclic,
+    ],
+    usage: { "codex:1": compact("codex"), "work:1": compact("work") },
+  });
+});
+
+test.each(["disabled", "empty", "unsupported", "denied"])(
+  "remote profiles survive %s usage",
+  async (mode) => {
+    const requests: unknown[] = [];
+    const response = await routedProfiles(({ type, requestId }, reply) => {
+      requests.push(type);
+      if (type === "get_daemon_config_request") {
+        reply(
+          profileConfig(requestId, {
+            ...(mode === "empty" ? { agentProfiles: [] } : {}),
+            ...(mode === "disabled" ? { usage: { enabled: false } } : {}),
+          }),
+        );
+      }
+      if (type === "usage.list_reports.request") {
+        reply({
+          type: "usage.list_reports.response",
+          payload: { requestId, error: "access_denied" },
+        });
+      }
+    }, mode !== "unsupported");
+    expect(requests).toEqual(
+      mode === "denied"
+        ? ["get_daemon_config_request", "usage.list_reports.request"]
+        : ["get_daemon_config_request"],
+    );
+    expect(response.structuredContent).toEqual({
+      profiles:
+        mode === "empty"
+          ? []
+          : [{ ...destinationProfile, featureValues: destinationProfile.options }],
+    });
+  },
+);
+
+test.each(["get_daemon_config_request", "usage.list_reports.request"])(
+  "remote profiles reject a route lost during %s",
+  async (request) => {
+    await expect(
+      routedProfiles(({ type, requestId }, reply, disconnect) => {
+        if (type === request) disconnect();
+        else if (type === "get_daemon_config_request") reply(profileConfig(requestId));
+      }),
+    ).rejects.toMatchObject({ code: "DAEMON_CONNECTION_LOST" });
+  },
+);
+
+test("remote profiles bound usage to 1500 ms and handle a late rejection", async () => {
+  const { vi } = await import("vitest");
+  const client = new DaemonClient({ url: "ws://unused.invalid", clientId: "profiles" });
+  const pending = Promise.withResolvers<Awaited<ReturnType<DaemonClient["listUsageReports"]>>>();
+  const { MutableDaemonConfigSchema } = await import("@getpaseo/protocol/messages");
+  vi.spyOn(client, "getDaemonConfig").mockResolvedValue({
+    requestId: "cfg",
+    config: MutableDaemonConfigSchema.parse(profileConfig("cfg").payload.config),
+  });
+  vi.spyOn(client, "listUsageReports").mockReturnValue(pending.promise);
+  vi.useFakeTimers();
+  try {
+    const call = resolverFor(client, null).use("remote", (host) =>
+      host.listProfiles({}, {} as never),
+    );
+    const settled = vi.fn();
+    void call.then(settled);
+    await vi.advanceTimersByTimeAsync(1499);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toHaveBeenCalledOnce();
+    expect((await call).structuredContent).toEqual({
+      profiles: [{ ...destinationProfile, featureValues: destinationProfile.options }],
+    });
+    pending.reject(new Error("late rejection"));
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+    await client.close();
+  }
+});
+
+test("remote createAgent forwards trimmed settings.systemPrompt and normalizes quoted labels before policy check", async () => {
+  const { client, socket } = await olderHost();
+  const checkedLabels: Array<Record<string, string> | undefined> = [];
+  const resolver = createHostResolver({
+    serverId: "origin",
+    callerAgentId: "caller",
+    caller: () => visibleCodexCaller,
+    callerPolicy: {
+      assertMutableLabels(labels) {
+        checkedLabels.push(labels);
+        if (labels && Object.keys(labels).some((key) => key.startsWith("paseo."))) {
+          throw new Error("Agent callers cannot write reserved Paseo labels");
+        }
+      },
+    },
+    local: {} as HostOperations,
+    hosts: () => ({
+      directory: async () => ({ self: { serverId: "origin", label: "Origin" }, hosts: [] }),
+      use: (_serverId, action) => action(client),
+    }),
+  });
+
+  await expect(
+    resolver.use("srv_older", (host) =>
+      host.createAgent(
+        { ...createArgs, labels: { '"paseo.parent-agent-id"': "spoofed" } },
+        {} as never,
+      ),
+    ),
+  ).rejects.toThrow(/reserved Paseo labels/i);
+  expect(socket.requests.map((request) => request.type)).not.toContain("create_agent_request");
+
+  const creating = resolver.use("srv_older", (host) =>
+    host.createAgent(
+      {
+        ...createArgs,
+        labels: { '"boss.run_id"': "run-99" },
+        settings: { modeId: "auto", systemPrompt: "  Stay read-only.  " },
+      },
+      {} as never,
+    ),
+  );
+  creating.catch(() => {});
+
+  const request = (await socket.createRequest()) as {
+    config: { systemPrompt?: string };
+    labels: Record<string, string>;
+  };
+  expect(checkedLabels.at(-1)).toEqual({ "boss.run_id": "run-99" });
+  expect(request.config.systemPrompt).toBe("Stay read-only.");
+  expect(request.labels).toMatchObject({ "boss.run_id": "run-99" });
+  expect(request.labels).not.toHaveProperty('"boss.run_id"');
+});
+
+test("remote createAgent omits blank settings.systemPrompt", async () => {
+  const { client, socket } = await olderHost();
+  const creating = resolverFor(client, visibleCodexCaller).use("srv_older", (host) =>
+    host.createAgent({ ...createArgs, settings: { systemPrompt: "   " } }, {} as never),
+  );
+  creating.catch(() => {});
+
+  const request = (await socket.createRequest()) as { config: Record<string, unknown> };
+  expect(request.config).not.toHaveProperty("systemPrompt");
+});
+
+test("remote listAgents with agentIds fetches exact IDs, filters internal/background workspaces, normalizes labels, and propagates connection loss", async () => {
+  const { vi } = await import("vitest");
+  const client = new DaemonClient({ url: "ws://unused.invalid", clientId: "agent-ids" });
+  const now = "2026-12-26T00:00:00.000Z";
+  const makeAgent = (id: string, overrides: Record<string, unknown> = {}) => ({
+    id,
+    provider: "codex",
+    cwd: "/repo/work",
+    workspaceId: "wks_vis",
+    model: "gpt-6.3",
+    createdAt: now,
+    updatedAt: now,
+    lastUserMessageAt: now,
+    status: "idle" as const,
+    capabilities: {
+      supportsStreaming: true,
+      supportsSessionPersistence: true,
+      supportsDynamicModes: true,
+      supportsMcpServers: true,
+      supportsReasoningStream: true,
+      supportsToolInvocations: true,
+    },
+    currentModeId: "auto",
+    availableModes: [],
+    pendingPermissions: [],
+    persistence: null,
+    title: id,
+    labels: { "boss.run_id": "run-1" },
+    ...overrides,
+  });
+
+  const agentsById = new Map([
+    ["id-active", makeAgent("id-active")],
+    ["id-archived", makeAgent("id-archived", { archivedAt: now, status: "closed" })],
+    ["id-bg-agent", makeAgent("id-bg-agent", { background: true })],
+    ["id-bg-ws", makeAgent("id-bg-ws", { workspaceId: "wks_bg" })],
+    ["id-internal", makeAgent("id-internal", { internal: true })],
+    ["id-prefix-target", makeAgent("id-prefix-target")],
+  ]);
+
+  agentsById.set(
+    "id-archived-bg-ws",
+    makeAgent("id-archived-bg-ws", {
+      workspaceId: "wks_archived_bg",
+      archivedAt: now,
+      status: "closed",
+    }),
+  );
+  agentsById.set(
+    "id-provider-unavailable",
+    makeAgent("id-provider-unavailable", { providerUnavailable: true }),
+  );
+  agentsById.set(
+    "id-projectless-query",
+    makeAgent("id-projectless-query", {
+      workspaceId: "wks_invoices",
+      title: "Generic helper",
+    }),
+  );
+
+  vi.spyOn(client, "getLastServerInfoMessage").mockReturnValue({
+    status: "server_info",
+    serverId: "srv_remote",
+    hostname: null,
+    version: null,
+    features: { discoveryQuery: true, workspaceArchiveList: true },
+  } as never);
+  const fetchAgentSpy = vi.spyOn(client, "fetchAgent").mockImplementation(async (input) => {
+    const id = typeof input === "string" ? input : input.agentId;
+    if (id === "ambig" || id === "ambig\nline") {
+      throw new Error(`Agent identifier "${id}" is ambiguous (ambig-1, ambig-2)`);
+    }
+    if (id === "id-prefix") {
+      return { agent: agentsById.get("id-prefix-target")! as never, project: null };
+    }
+    const found = agentsById.get(id);
+    return found ? { agent: found as never, project: null } : null;
+  });
+  const fetchWorkspaceSpy = vi
+    .spyOn(client, "fetchWorkspace")
+    .mockImplementation(async (workspaceId) => {
+      if (workspaceId === "wks_bg") {
+        return { ...workspace, id: "wks_bg", background: true } as never;
+      }
+      if (workspaceId === "wks_invoices") {
+        return {
+          ...workspace,
+          id: "wks_invoices",
+          projectId: null,
+          name: "Sort invoices",
+          branch: "feat/billing",
+          background: false,
+        } as never;
+      }
+      if (workspaceId === "wks_archived_bg") {
+        return null;
+      }
+      return { ...workspace, id: "wks_vis", background: false } as never;
+    });
+  const listArchivedWorkspacesSpy = vi
+    .spyOn(client, "listArchivedWorkspaces")
+    .mockImplementation(async (options) => {
+      if (options.workspaceId === "wks_archived_bg" && options.includeBackground) {
+        return {
+          workspaces: [
+            {
+              workspaceId: "wks_archived_bg",
+              projectId: "project_bg",
+              projectName: "BG",
+              name: "Archived BG",
+              branch: null,
+              archivedAt: now,
+              agents: [],
+            },
+          ],
+          hasMore: false,
+        };
+      }
+      return { workspaces: [], hasMore: false };
+    });
+  const fetchAgentsSpy = vi.spyOn(client, "fetchAgents");
+
+  try {
+    const defaultResult = await resolverFor(client, null).use("srv_remote", (host) =>
+      host.listAgents(
+        {
+          agentIds: [
+            "id-active",
+            "id-active",
+            "id-archived",
+            "id-bg-agent",
+            "id-bg-ws",
+            "id-internal",
+            "id-provider-unavailable",
+            "id-archived-bg-ws",
+            "id-prefix",
+            "ambig",
+            "ambig\nline",
+            "missing",
+          ],
+          labels: { '"boss.run_id"': "run-1" },
+        },
+        {} as never,
+      ),
+    );
+    expect(fetchAgentsSpy).not.toHaveBeenCalled();
+    expect(fetchWorkspaceSpy).not.toHaveBeenCalledWith("wks_archived_bg");
+    expect(defaultResult.structuredContent).toMatchObject({
+      totalCount: 1,
+      hasMore: false,
+      agents: [{ agentId: "id-active" }],
+    });
+
+    const archivedWithoutBg = await resolverFor(client, null).use("srv_remote", (host) =>
+      host.listAgents(
+        {
+          agentIds: ["id-active", "id-archived", "id-archived-bg-ws", "id-provider-unavailable"],
+          includeArchived: true,
+        },
+        {} as never,
+      ),
+    );
+    const archivedVisibleIds = (
+      archivedWithoutBg.structuredContent as { agents: Array<{ agentId: string }> }
+    ).agents.map((agent) => agent.agentId);
+    expect(archivedVisibleIds.sort()).toEqual(["id-active", "id-archived"]);
+
+    const projectlessQuery = await resolverFor(client, null).use("srv_remote", (host) =>
+      host.listAgents(
+        {
+          agentIds: ["id-active", "id-projectless-query"],
+          query: "invoices",
+        },
+        {} as never,
+      ),
+    );
+    expect(projectlessQuery.structuredContent).toMatchObject({
+      totalCount: 1,
+      hasMore: false,
+      agents: [{ agentId: "id-projectless-query" }],
+    });
+
+    const allResult = await resolverFor(client, null).use("srv_remote", (host) =>
+      host.listAgents(
+        {
+          agentIds: [
+            "id-active",
+            "id-archived",
+            "id-archived-bg-ws",
+            "id-bg-agent",
+            "id-bg-ws",
+            "id-internal",
+            "id-provider-unavailable",
+          ],
+          includeArchived: true,
+          includeBackground: true,
+        },
+        {} as never,
+      ),
+    );
+    const ids = (allResult.structuredContent as { agents: Array<{ agentId: string }> }).agents.map(
+      (agent) => agent.agentId,
+    );
+    expect(ids.sort()).toEqual([
+      "id-active",
+      "id-archived",
+      "id-archived-bg-ws",
+      "id-bg-agent",
+      "id-bg-ws",
+    ]);
+
+    await expect(
+      resolverFor(client, null).use("srv_remote", (host) =>
+        host.listAgents({ agentIds: ["id-active"], cwd: "~/dev" }, {} as never),
+      ),
+    ).rejects.toThrow(/absolute path/i);
+
+    listArchivedWorkspacesSpy.mockClear();
+    const archivedBgQuery = await resolverFor(client, null).use("srv_remote", (host) =>
+      host.listAgents(
+        {
+          agentIds: ["id-archived-bg-ws"],
+          includeArchived: true,
+          includeBackground: true,
+          query: "Archived BG",
+        },
+        {} as never,
+      ),
+    );
+    expect(archivedBgQuery.structuredContent).toMatchObject({ totalCount: 1 });
+    expect(listArchivedWorkspacesSpy).toHaveBeenCalledTimes(1);
+    expect(listArchivedWorkspacesSpy).toHaveBeenCalledWith({
+      limit: 1,
+      workspaceId: "wks_archived_bg",
+      includeBackground: true,
+    });
+
+    fetchAgentSpy.mockClear();
+    const manyIds = Array.from({ length: 20 }, (_, i) => `short-circuit-${i}`);
+    fetchAgentSpy.mockRejectedValueOnce(
+      new DaemonConnectionError("connection dropped", "DAEMON_CONNECTION_LOST"),
+    );
+    await expect(
+      resolverFor(client, null).use("srv_remote", (host) =>
+        host.listAgents({ agentIds: manyIds }, {} as never),
+      ),
+    ).rejects.toMatchObject({ code: "DAEMON_CONNECTION_LOST" });
+    expect(fetchAgentSpy.mock.calls.length).toBeLessThanOrEqual(8);
+  } finally {
+    await client.close();
+  }
+});
+
+test("remote listAgents with >20 agentIds raises default limit, honors explicit limit, and uses findWorkspace on older daemons", async () => {
+  const { vi } = await import("vitest");
+  const client = new DaemonClient({ url: "ws://unused.invalid", clientId: "agent-ids-compat" });
+  const now = "2026-12-26T00:00:00.000Z";
+  const allIds = Array.from({ length: 25 }, (_, i) => `compat-id-${i.toString().padStart(2, "0")}`);
+  vi.spyOn(client, "getLastServerInfoMessage").mockReturnValue({
+    status: "server_info",
+    serverId: "srv_old",
+    hostname: null,
+    version: null,
+    features: {},
+  } as never);
+  vi.spyOn(client, "fetchAgent").mockImplementation(async (input) => {
+    const id = typeof input === "string" ? input : input.agentId;
+    return {
+      agent: {
+        id,
+        provider: "codex",
+        cwd: "/repo/work",
+        workspaceId: "wks_compat",
+        model: "gpt-6.3",
+        createdAt: now,
+        updatedAt: now,
+        lastUserMessageAt: now,
+        status: "idle",
+        capabilities: {
+          supportsStreaming: true,
+          supportsSessionPersistence: true,
+          supportsDynamicModes: true,
+          supportsMcpServers: true,
+          supportsReasoningStream: true,
+          supportsToolInvocations: true,
+        },
+        currentModeId: "auto",
+        availableModes: [],
+        pendingPermissions: [],
+        persistence: null,
+        title: id,
+        labels: {},
+      } as never,
+      project: null,
+    };
+  });
+  const findWorkspaceSpy = vi
+    .spyOn(client, "findWorkspace")
+    .mockResolvedValue({ ...workspace, id: "wks_compat", background: false } as never);
+
+  try {
+    const expanded = await resolverFor(client, null).use("srv_old", (host) =>
+      host.listAgents({ agentIds: allIds }, {} as never),
+    );
+    expect(findWorkspaceSpy).toHaveBeenCalledTimes(1);
+    expect(expanded.structuredContent).toMatchObject({ totalCount: 25, hasMore: false });
+    expect(
+      (expanded.structuredContent as { agents: Array<{ agentId: string }> }).agents,
+    ).toHaveLength(25);
+
+    const capped = await resolverFor(client, null).use("srv_old", (host) =>
+      host.listAgents({ agentIds: allIds, limit: 7 }, {} as never),
+    );
+    expect(capped.structuredContent).toMatchObject({ totalCount: 25, hasMore: true });
+    expect(
+      (capped.structuredContent as { agents: Array<{ agentId: string }> }).agents,
+    ).toHaveLength(7);
+  } finally {
+    await client.close();
+  }
+});
+
+test("remote getActivity finalMessageOnly hydrates timeline before waitForFinish and handles fallbacks/errors", async () => {
+  const { vi } = await import("vitest");
+  const client = new DaemonClient({ url: "ws://unused.invalid", clientId: "final-activity" });
+  const fetchAgentSpy = vi.spyOn(client, "fetchAgent").mockResolvedValue({
+    agent: { id: "ag-remote-1", status: "closed", currentModeId: "auto" } as never,
+    project: null,
+  });
+  const hugeReply = `${"x".repeat(300_000)}\nVERDICT: PASSED`;
+  const callOrder: string[] = [];
+  let hydrated = false;
+  const timelineSpy = vi.spyOn(client, "fetchAgentTimeline").mockImplementation(async () => {
+    callOrder.push("timeline");
+    hydrated = true;
+    return {
+      window: { minSeq: 1, maxSeq: 42, nextSeq: 43 },
+      entries: [{ turnId: "t2", item: { type: "assistant_message", text: "truncated" } }],
+    } as never;
+  });
+  const waitSpy = vi.spyOn(client, "waitForFinish").mockImplementation(async () => {
+    callOrder.push("waitForFinish");
+    return {
+      status: "idle",
+      final: { id: "ag-remote-1", status: "closed", currentModeId: "auto" } as never,
+      error: null,
+      lastMessage: hydrated ? `  ${hugeReply}  ` : null,
+    };
+  });
+
+  try {
+    const settledResponse = await resolverFor(client, null).use("srv_remote", (host) =>
+      host.getActivity({ agentId: "ag-remote-1", limit: 1, finalMessageOnly: true }, {} as never),
+    );
+    expect(callOrder).toEqual(["timeline", "waitForFinish"]);
+    expect(timelineSpy).toHaveBeenCalledWith("ag-remote-1", { direction: "tail", limit: 1 });
+    expect(waitSpy).toHaveBeenCalledWith("ag-remote-1", 100);
+    expect(settledResponse.structuredContent).toEqual({
+      agentId: "ag-remote-1",
+      updateCount: 42,
+      currentModeId: "auto",
+      content: hugeReply,
+    });
+
+    // Empty / rewound timeline returns updateCount 0 immediately without waitForFinish.
+    waitSpy.mockClear();
+    timelineSpy.mockResolvedValueOnce({
+      window: { minSeq: 1, maxSeq: 5, nextSeq: 6 },
+      entries: [],
+    } as never);
+    const rewoundResponse = await resolverFor(client, null).use("srv_remote", (host) =>
+      host.getActivity({ agentId: "ag-remote-1", finalMessageOnly: true }, {} as never),
+    );
+    expect(waitSpy).not.toHaveBeenCalled();
+    expect(rewoundResponse.structuredContent).toEqual({
+      agentId: "ag-remote-1",
+      updateCount: 0,
+      currentModeId: "auto",
+      content: "No assistant message to display.",
+    });
+
+    // waitForFinish catch-branch error (non-null non-error final + error + null lastMessage) throws.
+    timelineSpy.mockResolvedValueOnce({
+      window: { minSeq: 1, maxSeq: 3, nextSeq: 4 },
+      entries: [{ turnId: "t1", item: { type: "assistant_message", text: "ok" } }],
+    } as never);
+    waitSpy.mockResolvedValueOnce({
+      status: "error",
+      final: { id: "ag-remote-1", status: "idle", currentModeId: "auto" } as never,
+      error: "timeline storage unavailable",
+      lastMessage: null,
+    });
+    await expect(
+      resolverFor(client, null).use("srv_remote", (host) =>
+        host.getActivity({ agentId: "ag-remote-1", finalMessageOnly: true }, {} as never),
+      ),
+    ).rejects.toThrow("timeline storage unavailable");
+
+    // waitForFinish timeout falls back cleanly to full timeline.
+    timelineSpy
+      .mockResolvedValueOnce({
+        window: { minSeq: 1, maxSeq: 3, nextSeq: 4 },
+        entries: [{ turnId: "t1", item: { type: "assistant_message", text: "tail" } }],
+      } as never)
+      .mockResolvedValueOnce({
+        agentId: "ag-remote-1",
+        agent: null,
+        epoch: "ep-1",
+        projection: "projected",
+        hasOlder: false,
+        hasNewer: false,
+        window: { minSeq: 1, maxSeq: 1, nextSeq: 2 },
+        entries: [
+          {
+            seqStart: 1,
+            seqEnd: 1,
+            turnId: "t1",
+            item: { type: "assistant_message", text: "Timeout fallback" },
+          },
+        ],
+      } as never);
+    waitSpy.mockResolvedValueOnce({
+      status: "timeout",
+      final: null,
+      error: null,
+      lastMessage: null,
+    });
+    const timeoutResponse = await resolverFor(client, null).use("srv_remote", (host) =>
+      host.getActivity({ agentId: "ag-remote-1", finalMessageOnly: true }, {} as never),
+    );
+    expect(timelineSpy).toHaveBeenLastCalledWith(
+      "ag-remote-1",
+      expect.objectContaining({ direction: "tail", projection: "projected" }),
+    );
+    expect(timeoutResponse.structuredContent).toEqual({
+      agentId: "ag-remote-1",
+      updateCount: 1,
+      currentModeId: "auto",
+      content: "Timeout fallback",
+    });
+
+    // Running agent skips waitForFinish and uses full timeline.
+    fetchAgentSpy.mockResolvedValueOnce({
+      agent: { id: "ag-remote-1", status: "running", currentModeId: "auto" } as never,
+      project: null,
+    });
+    timelineSpy.mockResolvedValueOnce({
+      agentId: "ag-remote-1",
+      agent: null,
+      epoch: "ep-1",
+      projection: "projected",
+      hasOlder: false,
+      hasNewer: false,
+      window: { minSeq: 1, maxSeq: 6, nextSeq: 7 },
+      entries: [
+        {
+          seqStart: 1,
+          seqEnd: 1,
+          turnId: "t1",
+          item: { type: "assistant_message", text: "Older reply" },
+        },
+        {
+          seqStart: 2,
+          seqEnd: 2,
+          turnId: "t2",
+          item: { type: "user_message", text: "Run review" },
+        },
+        {
+          seqStart: 3,
+          seqEnd: 3,
+          turnId: "t2",
+          item: { type: "assistant_message", messageId: "m2", text: "VERDICT: " },
+        },
+        {
+          seqStart: 4,
+          seqEnd: 4,
+          turnId: "t2",
+          item: { type: "notification", level: "info", message: "Mid-stream notice" },
+        },
+        {
+          seqStart: 5,
+          seqEnd: 5,
+          turnId: "t2",
+          item: { type: "assistant_message", messageId: "m2", text: "PASSED\nAll checks green." },
+        },
+        {
+          seqStart: 6,
+          seqEnd: 6,
+          turnId: "t2",
+          item: { type: "notification", level: "info", message: "Trailing notice" },
+        },
+      ],
+    } as never);
+
+    const runningResponse = await resolverFor(client, null).use("srv_remote", (host) =>
+      host.getActivity({ agentId: "ag-remote-1", limit: 1, finalMessageOnly: true }, {} as never),
+    );
+    expect(timelineSpy).toHaveBeenLastCalledWith(
+      "ag-remote-1",
+      expect.objectContaining({ direction: "tail", projection: "projected" }),
+    );
+    expect(runningResponse.structuredContent).toEqual({
+      agentId: "ag-remote-1",
+      updateCount: 6,
+      currentModeId: "auto",
+      content: "VERDICT: PASSED\nAll checks green.",
+    });
+
+    // User-only timeline (tail non-empty, waitForFinish lastMessage null) falls back to empty prompt.
+    fetchAgentSpy.mockResolvedValueOnce({
+      agent: { id: "ag-remote-1", status: "idle", currentModeId: "auto" } as never,
+      project: null,
+    });
+    timelineSpy
+      .mockResolvedValueOnce({
+        window: { minSeq: 1, maxSeq: 1, nextSeq: 2 },
+        entries: [{ turnId: "t1", item: { type: "user_message", text: "Hello" } }],
+      } as never)
+      .mockResolvedValueOnce({
+        agentId: "ag-remote-1",
+        agent: null,
+        epoch: "ep-1",
+        projection: "projected",
+        hasOlder: false,
+        hasNewer: false,
+        window: { minSeq: 1, maxSeq: 1, nextSeq: 2 },
+        entries: [
+          { seqStart: 1, seqEnd: 1, turnId: "t1", item: { type: "user_message", text: "Hello" } },
+        ],
+      } as never);
+    waitSpy.mockResolvedValueOnce({
+      status: "idle",
+      final: { id: "ag-remote-1", status: "idle", currentModeId: "auto" } as never,
+      error: null,
+      lastMessage: null,
+    });
+    const emptyResponse = await resolverFor(client, null).use("srv_remote", (host) =>
+      host.getActivity({ agentId: "ag-remote-1", finalMessageOnly: true }, {} as never),
+    );
+    expect(emptyResponse.structuredContent).toEqual({
+      agentId: "ag-remote-1",
+      updateCount: 1,
+      currentModeId: "auto",
+      content: "No assistant message to display.",
+    });
+  } finally {
+    await client.close();
+  }
+});

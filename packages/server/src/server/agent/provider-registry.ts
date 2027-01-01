@@ -1,4 +1,5 @@
 import type { Logger } from "pino";
+import { isDeepStrictEqual } from "node:util";
 import { normalizeAgentModelCatalog, type ProviderOptions } from "@getpaseo/protocol/agent-types";
 import type { ProviderInstanceHooks } from "@getpaseo/plugin/server/provider";
 
@@ -391,7 +392,7 @@ function mapRuntimeInfo(provider: AgentProvider, runtimeInfo: AgentRuntimeInfo):
 }
 
 function mapStreamEvent(provider: AgentProvider, event: AgentStreamEvent): AgentStreamEvent {
-  if (event.type === "model_changed") {
+  if (event.type === "model_changed" || event.type === "controls_changed") {
     return { ...event, provider, runtimeInfo: mapRuntimeInfo(provider, event.runtimeInfo) };
   }
   return {
@@ -589,6 +590,31 @@ function bindClientDirectMethods(inner: AgentClient) {
 // persistent catalog caches store only discovered entries and apply config overlays on load.
 const rawCatalogFetchers = new WeakMap<AgentClient, AgentClient["fetchCatalog"]>();
 
+function wrapCreateOptionResolver(
+  inner: AgentClient,
+  withDefaults: (own: ProviderOptions | undefined) => ProviderOptions | undefined,
+): AgentClient["resolveCreateProviderOptions"] {
+  const resolve = inner.resolveCreateProviderOptions?.bind(inner);
+  if (!resolve) return undefined;
+  return async (config) => {
+    const effective = withDefaults(config.providerOptions);
+    const resolved = await resolve({
+      ...config,
+      provider: inner.provider,
+      providerOptions: effective,
+    });
+    // Keep explicit values and provider corrections without freezing inherited defaults.
+    const own = Object.fromEntries(
+      Object.entries(resolved ?? {}).filter(
+        ([key, value]) =>
+          Object.hasOwn(config.providerOptions ?? {}, key) ||
+          !isDeepStrictEqual(value, effective?.[key]),
+      ),
+    );
+    return Object.keys(own).length ? own : undefined;
+  };
+}
+
 function wrapClientProvider(
   provider: AgentProvider,
   inner: AgentClient,
@@ -676,6 +702,7 @@ function wrapClientProvider(
             signal,
           })
       : undefined,
+    resolveCreateProviderOptions: wrapCreateOptionResolver(inner, withDefaults),
     effectiveOptions: (own) => withDefaults(own) ?? {},
     resolveCapabilities: inner.resolveCapabilities
       ? (own) => inner.resolveCapabilities!(withDefaults(own))

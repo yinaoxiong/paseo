@@ -2350,7 +2350,7 @@ describe("ScheduleService", () => {
       providerDefinitions: { claude: TEST_CLAUDE_PROVIDER_DEFINITION },
       registry: agentStorage,
     });
-    const service = createScheduleService({
+    const serviceOptions = {
       paseoHome: tempDir,
       logger: createTestLogger(),
       agentManager: manager,
@@ -2369,9 +2369,10 @@ describe("ScheduleService", () => {
         },
       },
       now: () => now,
-    });
+    } satisfies ScheduleServiceOptions;
+    const service = createScheduleService(serviceOptions);
 
-    await service.create({
+    const created = await service.create({
       prompt: "Use the stored launch config",
       cadence: { type: "every", everyMs: 60_000 },
       target: {
@@ -2397,7 +2398,7 @@ describe("ScheduleService", () => {
           },
         },
       },
-      maxRuns: 1,
+      maxRuns: 3,
     });
 
     now = new Date("2026-01-01T00:01:00.000Z");
@@ -2411,7 +2412,7 @@ describe("ScheduleService", () => {
       model: "test-model",
       modeId: "stored-mode",
       thinkingOptionId: "think-hard",
-      // Stored schedules written before options carry `featureValues`; launch folds them.
+      // Legacy create fields and canonical options have been merged at admission.
       providerOptions: {
         allowedTools: ["Read"],
         sandbox: { enabled: true, network: { allowLocalBinding: true } },
@@ -2426,6 +2427,36 @@ describe("ScheduleService", () => {
         },
       },
     });
+    await service.update({
+      id: created.id,
+      newAgentConfig: {
+        thinkingOptionId: "low",
+        providerOptions: { auto_accept: false, budget: 0 },
+      },
+    });
+    const restarted = createScheduleService(serviceOptions);
+    const persisted = await restarted.inspect(created.id);
+    expect(persisted.target).toMatchObject({
+      config: { thinkingOptionId: "low", providerOptions: { auto_accept: false, budget: 0 } },
+    });
+    now = new Date("2026-01-01T00:02:00.000Z");
+    await restarted.tick();
+    expect(createdConfigs).toHaveLength(2);
+    expect(createdConfigs[1]).toMatchObject({
+      modeId: "stored-mode",
+      thinkingOptionId: "low",
+      providerOptions: { auto_accept: false, budget: 0, resolved: true },
+      systemPrompt: "Stay concise.",
+    });
+    await restarted.update({
+      id: created.id,
+      newAgentConfig: { thinkingOptionId: null, providerOptions: null },
+    });
+    now = new Date("2026-01-01T00:03:00.000Z");
+    await restarted.tick();
+    expect(createdConfigs).toHaveLength(3);
+    expect(createdConfigs[2]).not.toHaveProperty("thinkingOptionId", "low");
+    expect(createdConfigs[2]?.providerOptions).toEqual({ resolved: true });
   });
 
   test("rejects numeric cron steps when creating or updating a schedule", async () => {
@@ -3251,6 +3282,122 @@ describe("ScheduleService", () => {
     ).rejects.toThrow("only valid for new-agent target schedules");
   });
 
+  test("App prompt-only and mode-only patches preserve stored aliases and hidden features", async () => {
+    const agentManager = new AgentManager({ logger: createTestLogger() });
+    const options = {
+      paseoHome: tempDir,
+      logger: createTestLogger(),
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      now: () => now,
+      runner: async () => ({ agentId: null, output: "ok" }),
+    };
+    const service = createScheduleService(options);
+    const created = await service.create({
+      prompt: "old",
+      cadence: { type: "every", everyMs: 60_000 },
+      target: {
+        type: "new-agent",
+        config: {
+          provider: "claude",
+          cwd: tempDir,
+          model: "sonnet-alias",
+          featureValues: { fast: false, budget: 0 },
+        },
+      },
+    });
+    // Shape emitted by an untouched App form after its catalog has canonicalized the display.
+    await service.update({ id: created.id, prompt: "new", newAgentConfig: { cwd: tempDir } });
+    await service.update({ id: created.id, newAgentConfig: { modeId: "manual" } });
+    const restarted = createScheduleService(options);
+    expect((await restarted.inspect(created.id)).target).toEqual({
+      type: "new-agent",
+      config: {
+        provider: "claude",
+        cwd: tempDir,
+        model: "sonnet-alias",
+        modeId: "manual",
+        providerOptions: { fast: false, budget: 0 },
+      },
+    });
+  });
+
+  test("schedule settings replace, clear, persist and reset only across changed identities", async () => {
+    const service = createScheduleService({
+      paseoHome: tempDir,
+      logger: createTestLogger(),
+      agentManager: new AgentManager({ logger: createTestLogger() }),
+      agentStorage,
+      providerSnapshotManager: NO_UNATTENDED_SCHEDULE_POLICY,
+      now: () => now,
+      runner: async () => ({ agentId: null, output: "ok" }),
+    });
+    const created = await service.create({
+      prompt: "settings",
+      cadence: { type: "every", everyMs: 60_000 },
+      target: {
+        type: "new-agent",
+        config: {
+          provider: "claude",
+          cwd: tempDir,
+          model: "sonnet",
+          modeId: "default",
+          thinkingOptionId: "high",
+          featureValues: { old: true },
+          providerOptions: { allowedTools: ["Read"] },
+          systemPrompt: "saved context",
+        },
+      },
+    });
+    const config = (s: StoredSchedule) => {
+      if (s.target.type !== "new-agent") throw new Error("wrong target");
+      return s.target.config;
+    };
+    const mixedPatch = {
+      providerOptions: { fast: false },
+      featureValues: { fast: true, budget: 0 },
+    };
+    const replaced = await service.update({
+      id: created.id,
+      newAgentConfig: mixedPatch,
+    });
+    expect(config(replaced).providerOptions).toEqual({ fast: false, budget: 0 });
+    await service.update({
+      id: created.id,
+      prompt: "App edits prompt",
+      newAgentConfig: { provider: "claude", model: "sonnet" },
+    });
+    expect(config(await service.inspect(created.id)).providerOptions).toEqual({
+      fast: false,
+      budget: 0,
+    });
+    expect(config(await service.inspect(created.id)).thinkingOptionId).toBe("high");
+    for (const value of [null, {}]) {
+      await service.update({ id: created.id, newAgentConfig: { providerOptions: value } });
+      expect(config(await service.inspect(created.id)).providerOptions).toEqual(value ?? undefined);
+    }
+    const changedModel = await service.update({
+      id: created.id,
+      newAgentConfig: { model: "opus", providerOptions: { fresh: true } },
+    });
+    expect(config(changedModel).thinkingOptionId).toBeUndefined();
+    expect(config(changedModel).modeId).toBe("default");
+    expect(config(changedModel).providerOptions).toEqual({ fresh: true });
+    const resetModel = await service.update({ id: created.id, newAgentConfig: { model: "haiku" } });
+    expect(config(resetModel).providerOptions).toBeUndefined();
+    const changedProvider = await service.update({
+      id: created.id,
+      newAgentConfig: { provider: "codex", modeId: "auto-review", thinkingOptionId: "low" },
+    });
+    expect(config(changedProvider)).toEqual({
+      provider: "codex",
+      cwd: tempDir,
+      modeId: "auto-review",
+      thinkingOptionId: "low",
+      systemPrompt: "saved context",
+    });
+  });
   test("update changes individual new-agent fields independently", async () => {
     const service = createScheduleService({
       paseoHome: tempDir,

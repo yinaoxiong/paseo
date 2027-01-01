@@ -1,6 +1,6 @@
-import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { readAllAgentTimelineItems } from "./timeline/testing.js";
 import { AgentRunState, ForegroundPromptStart } from "./agent-run-state.js";
+import { DaemonClient, DaemonConnectionError } from "@getpaseo/client/internal/daemon-client";
 import {
   createAgentSubscriptions,
   createMemoryAgentSubscriptionStore,
@@ -1006,6 +1006,7 @@ async function createAgentMcpServer(
     createAgentSubscriptions({
       store,
       messages: () => messages,
+      acceptNotice: ({ admit }) => admit(),
       callerIsActive: async (id) => !(await options.agentStorage.get(id))?.archivedAt,
       serverId: options.serverId ?? "self",
       logger: options.logger,
@@ -7535,6 +7536,114 @@ describe("create_schedule MCP tool", () => {
     );
   });
 
+  it("schedule settings are scoped, explicit and free of implicit caller context", async () => {
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    const caller = {
+      id: "parent-agent",
+      provider: "codex",
+      cwd: REPO_CWD,
+      lifecycle: "idle",
+      currentModeId: "auto-review",
+      availableModes: [],
+      controls: [{ type: "toggle", key: "fast", label: "Fast" }],
+      config: {
+        title: "parent",
+        model: "gpt-5.4",
+        thinkingOptionId: "high",
+        providerOptions: { custom: true, fast: true },
+        systemPrompt: "private instructions",
+        mcpServers: { private: { command: "private" } },
+      },
+    } as ManagedAgent;
+    spies.agentManager.getAgent.mockReturnValue(caller);
+    const createOrReplace = vi.fn(async (input: CreateScheduleInput) =>
+      createStoredSchedule(input),
+    );
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      scheduleService: { createOrReplace } as unknown as ScheduleService,
+      callerAgentId: "parent-agent",
+      logger,
+    });
+    const tool = registeredTool(server, "create_schedule");
+    const base = { prompt: "monitor", cron: "*/5 * * * *" };
+    const independent = await tool.handler({
+      ...base,
+      inheritCallerSettings: false,
+      mode: "auto-review",
+      thinking: "low",
+      features: { fast: false },
+    });
+    expect(independent.structuredContent.target.config).toEqual({
+      provider: "codex",
+      model: "gpt-5.4",
+      cwd: REPO_CWD,
+      modeId: "auto-review",
+      thinkingOptionId: "low",
+      providerOptions: { fast: false },
+    });
+    caller.config.providerOptions = { ...caller.config.providerOptions, service_tier: "fast" };
+    const normal = await tool.handler({
+      ...base,
+      features: { service_tier: "default", enabled: false, budget: 0 },
+      providerOptions: { service_tier: "balanced" },
+    });
+    expect(normal.structuredContent.target.config.providerOptions).toEqual({
+      custom: true,
+      service_tier: "balanced",
+      enabled: false,
+      budget: 0,
+    });
+    expect(normal.structuredContent.target.config).not.toHaveProperty("featureValues");
+    delete caller.config.providerOptions.service_tier;
+    const cleared = await tool.handler({ ...base, mode: null, thinking: null, features: null });
+    expect(cleared.structuredContent.target.config).toEqual({
+      provider: "codex",
+      model: "gpt-5.4",
+      cwd: REPO_CWD,
+      providerOptions: { custom: true },
+    });
+    const crossModel = await tool.handler({ ...base, provider: "codex/gpt-6-luna" });
+    expect(crossModel.structuredContent.target.config).toEqual({
+      provider: "codex",
+      model: "gpt-6-luna",
+      cwd: REPO_CWD,
+      modeId: "auto-review",
+      providerOptions: { custom: true },
+    });
+    const providerDefault = await tool.handler({ ...base, provider: "codex" });
+    expect(providerDefault.structuredContent.target.config).toEqual({
+      provider: "codex",
+      cwd: REPO_CWD,
+      modeId: "auto-review",
+      providerOptions: { custom: true },
+    });
+    const noOverrides = await tool.handler({ ...base, inheritCallerSettings: false });
+    expect(noOverrides.structuredContent.target.config).toEqual({
+      provider: "codex",
+      model: "gpt-5.4",
+      cwd: REPO_CWD,
+    });
+    const emptyFeatures = await tool.handler({ ...base, features: {} });
+    expect(emptyFeatures.structuredContent.target.config).not.toHaveProperty("featureValues");
+    const crossProvider = await tool.handler({ ...base, provider: "claude/sonnet" });
+    expect(crossProvider.structuredContent.target.config).toEqual({
+      provider: "claude",
+      model: "sonnet",
+      cwd: REPO_CWD,
+    });
+    const same = await tool.handler(base);
+    expect(same.structuredContent.target.config).toEqual({
+      provider: "codex",
+      model: "gpt-5.4",
+      cwd: REPO_CWD,
+      modeId: "auto-review",
+      thinkingOptionId: "high",
+      providerOptions: { custom: true, fast: true },
+    });
+  });
   it("inherits the caller provider, model, and features when provider is omitted", async () => {
     const { agentManager, agentStorage, spies } = createTestDeps();
     spies.agentManager.getAgent.mockReturnValue({
@@ -7578,6 +7687,111 @@ describe("create_schedule MCP tool", () => {
         providerOptions: { auto_accept: true },
       },
     });
+  });
+
+  it("sets the thinking option for each scheduled run with an explicit provider", async () => {
+    const { agentManager, agentStorage } = createTestDeps();
+    const createOrReplace = vi.fn(async (input: CreateScheduleInput) =>
+      createStoredSchedule(input),
+    );
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      scheduleService: { createOrReplace } as unknown as ScheduleService,
+      logger,
+    });
+    const tool = registeredTool(server, "create_schedule");
+
+    await tool.handler({
+      prompt: "check the run",
+      cron: "*/10 * * * *",
+      provider: "codex/gpt-5.4",
+      thinking: "  low  ",
+    });
+
+    expect(createOrReplace).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target: {
+          type: "new-agent",
+          config: {
+            provider: "codex",
+            cwd: process.cwd(),
+            model: "gpt-5.4",
+            thinkingOptionId: "low",
+          },
+        },
+      }),
+    );
+  });
+
+  it("overrides the inherited caller thinking option only when thinking is given", async () => {
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    spies.agentManager.getAgent.mockReturnValue({
+      id: "parent-agent",
+      provider: "codex",
+      cwd: REPO_CWD,
+      lifecycle: "idle",
+      currentModeId: "auto-review",
+      availableModes: [],
+      config: {
+        title: "Parent agent",
+        model: "gpt-5.4",
+        thinkingOptionId: "xhigh",
+      },
+    } as ManagedAgent);
+    const createOrReplace = vi.fn(async (input: CreateScheduleInput) =>
+      createStoredSchedule(input),
+    );
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      scheduleService: { createOrReplace } as unknown as ScheduleService,
+      callerAgentId: "parent-agent",
+      logger,
+    });
+    const tool = registeredTool(server, "create_schedule");
+
+    const inherited = await tool.handler({ prompt: "check the run", cron: "*/10 * * * *" });
+    const overridden = await tool.handler({
+      prompt: "check the run cheaply",
+      cron: "*/10 * * * *",
+      thinking: "low",
+    });
+
+    expect(inherited.structuredContent.target).toMatchObject({
+      type: "new-agent",
+      config: { thinkingOptionId: "xhigh" },
+    });
+    expect(overridden.structuredContent.target).toEqual({
+      type: "new-agent",
+      config: {
+        provider: "codex",
+        cwd: REPO_CWD,
+        modeId: "auto-review",
+        model: "gpt-5.4",
+        thinkingOptionId: "low",
+      },
+    });
+  });
+
+  it.each(["", "   "])("rejects create_schedule blank thinking %#", async (thinking) => {
+    const { agentManager, agentStorage } = createTestDeps();
+    const createOrReplace = vi.fn();
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      scheduleService: { createOrReplace } as unknown as ScheduleService,
+      logger,
+    });
+    const tool = registeredTool(server, "create_schedule");
+
+    await expect(
+      tool.handler({ prompt: "check", cron: "*/10 * * * *", provider: "codex", thinking }),
+    ).rejects.toThrow();
+    expect(createOrReplace).not.toHaveBeenCalled();
   });
 
   it("passes timezone through cron create_schedule input", async () => {
@@ -8139,6 +8353,85 @@ describe("update_schedule MCP tool", () => {
     });
   });
 
+  it("sets and clears the thinking option for scheduled runs", async () => {
+    const { agentManager, agentStorage } = createTestDeps();
+    const stored = makeStoredSchedule();
+    const update = vi.fn(async (_input: UpdateScheduleInput) => stored);
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      scheduleService: scheduleServiceWithUpdate(update, stored),
+      logger,
+    });
+    const tool = registeredTool(server, "update_schedule");
+
+    await tool.handler({ id: "schedule-1", thinking: " low " });
+    await tool.handler({ id: "schedule-1", thinking: null });
+
+    expect(update).toHaveBeenNthCalledWith(1, {
+      id: "schedule-1",
+      newAgentConfig: { thinkingOptionId: "low" },
+    });
+    expect(update).toHaveBeenNthCalledWith(2, {
+      id: "schedule-1",
+      newAgentConfig: { thinkingOptionId: null },
+    });
+  });
+
+  it.each([
+    [{ features: null }, null],
+    [{ features: {} }, {}],
+    [{ features: { fast: false, budget: 0 } }, { fast: false, budget: 0 }],
+    [{ features: { fast: true }, providerOptions: null }, null],
+    [{ features: { fast: true }, providerOptions: {} }, {}],
+    [
+      { features: { fast: true, budget: 0 }, providerOptions: { fast: false } },
+      { fast: false, budget: 0 },
+    ],
+  ] as const)("passes canonical option updates for %j", async (options, providerOptions) => {
+    const { agentManager, agentStorage } = createTestDeps();
+    const stored = makeStoredSchedule();
+    const update = vi.fn(async (_input: UpdateScheduleInput) => stored);
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      scheduleService: scheduleServiceWithUpdate(update, stored),
+      logger,
+    });
+    await registeredTool(server, "update_schedule").handler({ id: "schedule-1", ...options });
+    expect(update).toHaveBeenCalledWith({
+      id: "schedule-1",
+      newAgentConfig: { providerOptions },
+    });
+  });
+
+  it.each([[], true, "fast"])("rejects non-object schedule features: %j", async (features) => {
+    const { agentManager, agentStorage } = createTestDeps();
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      scheduleService: scheduleServiceWithUpdate(vi.fn()),
+      logger,
+    });
+    await expect(
+      registeredTool(server, "create_schedule").handler({
+        prompt: "monitor",
+        cron: "0 0 * * *",
+        provider: "codex",
+        features,
+      }),
+    ).rejects.toThrow();
+    await expect(
+      registeredTool(server, "update_schedule").handler({
+        id: "s",
+        features,
+      }),
+    ).rejects.toThrow();
+  });
+
   it("rejects conflicting model and expiry inputs", async () => {
     const { agentManager, agentStorage } = createTestDeps();
     const update = vi.fn();
@@ -8167,16 +8460,128 @@ describe("update_schedule MCP tool", () => {
     ).rejects.toThrow("Specify at most one of expiresIn or clearExpires");
     expect(update).not.toHaveBeenCalled();
   });
+
+  it("returns a summary without run history", async () => {
+    const { agentManager, agentStorage } = createTestDeps();
+    const stored = {
+      ...makeStoredSchedule(),
+      runs: [
+        {
+          id: "run-1",
+          scheduledFor: "2026-04-11T00:00:00.000Z",
+          startedAt: "2026-04-11T00:00:01.000Z",
+          endedAt: "2026-04-11T00:00:05.000Z",
+          status: "succeeded" as const,
+          agentId: null,
+          output: "done",
+          error: null,
+        },
+      ],
+    };
+    const update = vi.fn(async () => stored);
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      scheduleService: scheduleServiceWithUpdate(update, stored),
+      logger,
+    });
+    const tool = registeredTool(server, "update_schedule");
+
+    const result = await tool.handler({
+      id: "schedule-1",
+      name: "updated name",
+    });
+
+    expect(result.structuredContent).toEqual({
+      id: "schedule-1",
+      name: "test schedule",
+      prompt: "say hello",
+      cadence: { type: "every", everyMs: 300000 },
+      target: { type: "new-agent", config: { provider: "claude", cwd: "/tmp" } },
+      status: "active",
+      createdAt: "2026-04-11T00:00:00.000Z",
+      updatedAt: "2026-04-11T00:00:00.000Z",
+      nextRunAt: "2026-04-11T00:05:00.000Z",
+      lastRunAt: null,
+      pausedAt: null,
+      expiresAt: null,
+      maxRuns: null,
+    });
+  });
+});
+
+describe("inspect_schedule MCP tool", () => {
+  const logger = createTestLogger();
+
+  it("returns counts and the latest run preview without the full history", async () => {
+    const { agentManager, agentStorage } = createTestDeps();
+    const stored = createStoredSchedule({
+      name: "nightly",
+      prompt: "say hello",
+      cadence: { type: "cron", expression: "*/5 * * * *" },
+      target: { type: "new-agent", config: { provider: "codex", cwd: "/tmp" } },
+    });
+    stored.runs = [
+      {
+        id: "run-1",
+        scheduledFor: "2026-04-11T00:00:00.000Z",
+        startedAt: "2026-04-11T00:00:01.000Z",
+        endedAt: "2026-04-11T00:00:05.000Z",
+        status: "failed",
+        agentId: null,
+        output: "old",
+        error: "boom",
+      },
+      {
+        id: "run-2",
+        scheduledFor: "2026-04-11T00:05:00.000Z",
+        startedAt: "2026-04-11T00:05:01.000Z",
+        endedAt: "2026-04-11T00:05:05.000Z",
+        status: "succeeded",
+        agentId: null,
+        output: "latest",
+        error: null,
+      },
+    ];
+    const inspect = vi.fn(async () => stored);
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      scheduleService: { inspect } as unknown as ScheduleService,
+      logger,
+    });
+    const tool = registeredTool(server, "inspect_schedule");
+
+    const result = await tool.handler({ id: "schedule-1" });
+
+    expect(result.structuredContent).toMatchObject({
+      id: "schedule-1",
+      name: "nightly",
+      prompt: "say hello",
+      runCount: 2,
+      failedCount: 1,
+      lastRun: stored.runs[1],
+    });
+    expect(result.structuredContent).not.toHaveProperty("runs");
+  });
 });
 
 describe("schedule_logs MCP tool", () => {
   const logger = createTestLogger();
 
-  function makeRun(overrides: Partial<{ id: string; status: string }> = {}) {
+  function makeRun(
+    overrides: Partial<{
+      id: string;
+      status: "running" | "succeeded" | "failed";
+      startedAt: string;
+    }> = {},
+  ) {
     return {
       id: overrides.id ?? "run-1",
       scheduledFor: "2026-04-11T00:00:00.000Z",
-      startedAt: "2026-04-11T00:00:01.000Z",
+      startedAt: overrides.startedAt ?? "2026-04-11T00:00:01.000Z",
       endedAt: "2026-04-11T00:00:05.000Z",
       status: overrides.status ?? "succeeded",
       agentId: null,
@@ -8185,27 +8590,88 @@ describe("schedule_logs MCP tool", () => {
     };
   }
 
-  it("returns runs for a schedule", async () => {
+  function storedWithRuns(runs: ReturnType<typeof makeRun>[]): StoredSchedule {
+    return {
+      ...createStoredSchedule({
+        prompt: "say hello",
+        cadence: { type: "cron", expression: "*/5 * * * *" },
+        target: { type: "new-agent", config: { provider: "codex", cwd: "/tmp" } },
+      }),
+      runs,
+    };
+  }
+
+  it("returns a newest-first page instead of the full history", async () => {
     const { agentManager, agentStorage } = createTestDeps();
-    const runs = [makeRun({ id: "run-1" }), makeRun({ id: "run-2", status: "failed" })];
-    const logs = vi.fn(async (_id: string) => runs);
-    const inspect = vi.fn(async () => ({
-      id: "schedule-1",
-      target: { type: "new-agent", config: { provider: "codex", cwd: "/tmp" } },
-    }));
+    const runs = Array.from({ length: 3 }, (_, index) =>
+      makeRun({
+        id: `run-${index + 1}`,
+        startedAt: `2026-04-11T00:0${index}:01.000Z`,
+      }),
+    );
+    const inspect = vi.fn(async () => storedWithRuns(runs));
     const server = await createAgentMcpServer({
       agentManager,
       agentStorage,
       providerSnapshotManager: createOpenCodeManager().manager,
-      scheduleService: { logs, inspect } as unknown as ScheduleService,
+      scheduleService: { inspect } as unknown as ScheduleService,
       logger,
     });
     const tool = registeredTool(server, "schedule_logs");
 
     const result = await tool.handler({ id: "schedule-1" });
 
-    expect(logs).toHaveBeenCalledWith("schedule-1");
-    expect(result.structuredContent).toEqual({ runs });
+    expect(result.structuredContent).toEqual({
+      runs: [runs[2], runs[1], runs[0]],
+      total: 3,
+      returned: 3,
+      hasMore: false,
+      nextBefore: null,
+    });
+  });
+
+  it("pages older runs from before and rejects oversize limits", async () => {
+    const { agentManager, agentStorage } = createTestDeps();
+    const runs = Array.from({ length: 5 }, (_, index) =>
+      makeRun({
+        id: `run-${index + 1}`,
+        startedAt: `2026-04-11T00:0${index}:01.000Z`,
+      }),
+    );
+    const inspect = vi.fn(async () => storedWithRuns(runs));
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      scheduleService: { inspect } as unknown as ScheduleService,
+      logger,
+    });
+    const tool = registeredTool(server, "schedule_logs");
+
+    const first = await tool.handler({ id: "schedule-1", limit: 2 });
+    expect(first.structuredContent).toEqual({
+      runs: [runs[4], runs[3]],
+      total: 5,
+      returned: 2,
+      hasMore: true,
+      nextBefore: "run-4",
+    });
+
+    const second = await tool.handler({
+      id: "schedule-1",
+      limit: 2,
+      before: "run-4",
+    });
+    expect(second.structuredContent).toEqual({
+      runs: [runs[2], runs[1]],
+      total: 5,
+      returned: 2,
+      hasMore: true,
+      nextBefore: "run-2",
+    });
+
+    const parsed = await tool.inputSchema.safeParseAsync({ id: "schedule-1", limit: 101 });
+    expect(parsed.success).toBe(false);
   });
 
   it("throws when schedule service is not configured", async () => {
@@ -8221,6 +8687,51 @@ describe("schedule_logs MCP tool", () => {
     await expect(tool.handler({ id: "schedule-1" })).rejects.toThrow(
       "Schedule service is not configured",
     );
+  });
+});
+
+describe("run_schedule_once MCP tool", () => {
+  const logger = createTestLogger();
+
+  it("returns a summary without run history", async () => {
+    const { agentManager, agentStorage } = createTestDeps();
+    const stored = createStoredSchedule({
+      prompt: "say hello",
+      cadence: { type: "cron", expression: "*/5 * * * *" },
+      target: { type: "new-agent", config: { provider: "codex", cwd: "/tmp" } },
+    });
+    stored.runs = [
+      {
+        id: "run-1",
+        scheduledFor: "2026-04-11T00:00:00.000Z",
+        startedAt: "2026-04-11T00:00:01.000Z",
+        endedAt: "2026-04-11T00:00:05.000Z",
+        status: "succeeded",
+        agentId: null,
+        output: "done",
+        error: null,
+      },
+    ];
+    const inspect = vi.fn(async () => stored);
+    const runOnce = vi.fn(async () => stored);
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      scheduleService: { inspect, runOnce } as unknown as ScheduleService,
+      logger,
+    });
+    const tool = registeredTool(server, "run_schedule_once");
+
+    const result = await tool.handler({ id: "schedule-1" });
+
+    expect(runOnce).toHaveBeenCalledWith("schedule-1");
+    expect(result.structuredContent).not.toHaveProperty("runs");
+    expect(result.structuredContent).toMatchObject({
+      id: "schedule-1",
+      prompt: "say hello",
+      status: "active",
+    });
   });
 });
 
@@ -8437,7 +8948,7 @@ describe("agent profile listing MCP tool", () => {
 
     const response = await tool.handler({});
 
-    // The config store holds profiles with `options` only; the tool reports them as stored.
+    // Internal options remain canonical; the MCP boundary also serves installed legacy callers.
     expect(response.structuredContent).toEqual({
       profiles: [
         {
@@ -8449,6 +8960,7 @@ describe("agent profile listing MCP tool", () => {
           thinkingOptionId: "high",
           options: { fast_mode: true },
           systemPrompt: "Focus on layout, accessibility, and design tokens.",
+          featureValues: { fast_mode: true },
           notes: "Use for UI work: components, layout, design tokens. Not for backend.",
         },
       ],
@@ -8494,6 +9006,33 @@ describe("agent profile listing MCP tool", () => {
       undefined,
       expect.any(Object),
     );
+  });
+
+  it("preserves Normal, false, zero and null in the legacy profile alias without mutating stored options", async () => {
+    const { agentManager, agentStorage } = createTestDeps();
+    const options = {
+      service_tier: "default",
+      context_window: "default",
+      test_feature: false,
+      budget: 0,
+      optional: null,
+    };
+    const profiles: AgentProfile[] = [{ id: "normal", name: "Normal", provider: "codex", options }];
+    const store = daemonConfigStoreStub(profiles);
+    const before = structuredClone(store.get());
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      daemonConfigStore: store,
+      logger,
+    });
+    const response = await registeredTool(server, "list_profiles").handler({});
+    expect(response.structuredContent).toEqual({
+      profiles: [{ ...profiles[0], featureValues: options }],
+    });
+    expect(store.get()).toEqual(before);
+    expect(store.get().agentProfiles?.[0].featureValues).toBeUndefined();
   });
 
   it("returns an empty array when no profiles are configured", async () => {
@@ -9681,6 +10220,258 @@ describe("agent snapshot MCP serialization", () => {
       ),
     );
   });
+
+  it("list_agents filters by exact agentIds, respects archived/background defaults, and raises default limit to unique ID count", async () => {
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    const now = Date.now();
+    const records = Array.from({ length: 25 }, (_, index) =>
+      createStoredRecord({
+        id: `batch-agent-${index.toString().padStart(2, "0")}`,
+        updatedAt: new Date(now - index * 1000).toISOString(),
+        archivedAt: index === 24 ? new Date(now - 24_000).toISOString() : undefined,
+        background: index === 23 ? true : undefined,
+      }),
+    );
+    stubBoundedAgentRecords(spies.agentStorage, records);
+
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      logger: createTestLogger(),
+      providerSnapshotManager: createClaudeOnlyManager(),
+    });
+    const tool = registeredTool(server, "list_agents");
+
+    const requestedIds = records.map((record) => record.id);
+    const defaultResp = await invokeToolWithParsedInput(tool, {
+      agentIds: [...requestedIds, requestedIds[0]!],
+    });
+    expect(defaultResp.structuredContent).toMatchObject({
+      totalCount: 23,
+      hasMore: false,
+    });
+    expect(agentsOf(defaultResp)).toHaveLength(23);
+
+    const allResp = await invokeToolWithParsedInput(tool, {
+      agentIds: requestedIds,
+      includeArchived: true,
+      includeBackground: true,
+    });
+    expect(allResp.structuredContent).toMatchObject({
+      totalCount: 25,
+      hasMore: false,
+    });
+    expect(agentsOf(allResp)).toHaveLength(25);
+
+    const cappedResp = await invokeToolWithParsedInput(tool, {
+      agentIds: requestedIds,
+      includeArchived: true,
+      includeBackground: true,
+      limit: 5,
+    });
+    expect(cappedResp.structuredContent).toMatchObject({
+      totalCount: 25,
+      hasMore: true,
+    });
+    expect(agentsOf(cappedResp)).toHaveLength(5);
+
+    const prefixMiss = await invokeToolWithParsedInput(tool, {
+      agentIds: ["batch-agent-0"],
+    });
+    expect(prefixMiss.structuredContent).toMatchObject({ totalCount: 0, hasMore: false });
+
+    await expect(invokeToolWithParsedInput(tool, { agentIds: [] })).rejects.toThrow();
+    await expect(
+      invokeToolWithParsedInput(tool, {
+        agentIds: Array.from({ length: 101 }, (_, i) => `id-${i}`),
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("normalizes quoted MCP label keys on create_agent, update_agent, and list_agents without matching legacy dirty stored keys", async () => {
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    const caller = createManagedAgent({
+      id: "caller-agent",
+      cwd: REPO_CWD,
+      workspaceId: "wks_caller",
+    });
+    const target = createManagedAgent({
+      id: "target-agent",
+      cwd: REPO_CWD,
+      labels: { "paseo.parent-agent-id": "caller-agent" },
+    });
+    spies.agentManager.getAgent.mockImplementation((id: string) => {
+      if (id === caller.id) return caller;
+      if (id === target.id) return target;
+      return undefined;
+    });
+    spies.agentManager.createAgent.mockResolvedValue(
+      createManagedAgent({ id: "created-clean", cwd: REPO_CWD }),
+    );
+    spies.agentStorage.listActive.mockResolvedValue([
+      createStoredRecord({
+        id: "clean-stored",
+        archivedAt: undefined,
+        labels: { "boss.run_id": "run-123" },
+      }),
+      createStoredRecord({
+        id: "legacy-dirty-stored",
+        archivedAt: undefined,
+        labels: { '"boss.run_id"': "run-123" },
+      }),
+    ]);
+
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      callerAgentId: caller.id,
+      logger: createTestLogger(),
+      providerSnapshotManager: createClaudeOnlyManager(),
+    });
+
+    const createTool = registeredTool(server, "create_agent");
+    await invokeToolWithParsedInput(createTool, {
+      provider: "claude/claude-sonnet-4-20250514",
+      title: "Clean label child",
+      initialPrompt: "check",
+      relationship: { kind: "detached" },
+      workspace: { kind: "current" },
+      labels: { '"boss.run_id"': "run-123", '"boss.role"': "reviewer", "boss.role": "reviewer" },
+    });
+    expect(spies.agentManager.createAgent).toHaveBeenCalledWith(
+      expect.anything(),
+      undefined,
+      expect.objectContaining({
+        labels: expect.objectContaining({
+          "boss.run_id": "run-123",
+          "boss.role": "reviewer",
+        }),
+      }),
+    );
+    const createdCallLabels = spies.agentManager.createAgent.mock.calls.at(-1)?.[2]?.labels;
+    expect(createdCallLabels).not.toHaveProperty('"boss.run_id"');
+
+    await expect(
+      invokeToolWithParsedInput(createTool, {
+        provider: "claude/claude-sonnet-4-20250514",
+        title: "Reserved bypass attempt",
+        initialPrompt: "check",
+        relationship: { kind: "detached" },
+        workspace: { kind: "current" },
+        labels: { '"paseo.parent-agent-id"': "spoofed" },
+      }),
+    ).rejects.toThrow(/reserved Paseo labels/i);
+
+    await expect(
+      invokeToolWithParsedInput(createTool, {
+        provider: "claude/claude-sonnet-4-20250514",
+        title: "Conflicting label attempt",
+        initialPrompt: "check",
+        relationship: { kind: "detached" },
+        workspace: { kind: "current" },
+        labels: { '"boss.run_id"': "a", "boss.run_id": "b" },
+      }),
+    ).rejects.toThrow(/Conflicting label values/i);
+
+    const updateTool = registeredTool(server, "update_agent");
+    await invokeToolWithParsedInput(updateTool, {
+      agentId: target.id,
+      labels: { '"boss.run_id"': "run-456" },
+    });
+    expect(spies.agentManager.updateAgentMetadata).toHaveBeenCalledWith(
+      target.id,
+      expect.objectContaining({
+        labels: { "boss.run_id": "run-456" },
+      }),
+    );
+
+    await expect(
+      invokeToolWithParsedInput(updateTool, {
+        agentId: target.id,
+        labels: { '"paseo.parent-server-id"': "spoofed" },
+      }),
+    ).rejects.toThrow(/reserved Paseo labels/i);
+
+    const listTool = registeredTool(server, "list_agents");
+    const listResp = await invokeToolWithParsedInput(listTool, {
+      labels: { '"boss.run_id"': "run-123" },
+    });
+    expect(agentsOf(listResp).map((agent) => agent.agentId)).toEqual(["clean-stored"]);
+
+    await invokeToolWithParsedInput(createTool, {
+      provider: "claude/claude-sonnet-4-20250514",
+      title: "Boundary label keys",
+      initialPrompt: "check",
+      relationship: { kind: "detached" },
+      workspace: { kind: "current" },
+      labels: {
+        '""': "empty-quoted",
+        '""foo""': "double-quoted",
+        '"a"b"': "inner-quote",
+        '"__proto__"': "safe-own-prop",
+      },
+    });
+    const boundaryLabels = spies.agentManager.createAgent.mock.calls.at(-1)?.[2]?.labels as Record<
+      string,
+      string
+    >;
+    expect(boundaryLabels['""']).toBe("empty-quoted");
+    expect(boundaryLabels['""foo""']).toBe("double-quoted");
+    expect(boundaryLabels['"a"b"']).toBe("inner-quote");
+    expect(Object.hasOwn(boundaryLabels, "__proto__")).toBe(true);
+    expect(boundaryLabels["__proto__"]).toBe("safe-own-prop");
+  });
+
+  it("get_agent_activity supports finalMessageOnly using describeTimeline and getLastAssistantMessage without walking full history", async () => {
+    const { agentManager, agentStorage, spies } = createTestDeps();
+    const snapshot = createManagedAgent({
+      id: "final-msg-agent",
+      currentModeId: "auto",
+    });
+    spies.agentManager.getAgent.mockReturnValue(snapshot);
+    spies.agentManager.describeTimeline.mockResolvedValue({
+      epoch: "ep-1",
+      size: 4,
+      retirementCount: 0,
+    });
+    spies.agentManager.getLastAssistantMessage.mockResolvedValue(
+      "  VERDICT: PASSED\nFull detailed review body.  ",
+    );
+
+    const server = await createAgentMcpServer({
+      agentManager,
+      agentStorage,
+      logger: createTestLogger(),
+      providerSnapshotManager: createClaudeOnlyManager(),
+    });
+    const tool = registeredTool(server, "get_agent_activity");
+    const response = await invokeToolWithParsedInput(tool, {
+      agentId: "final-msg-agent",
+      limit: 1,
+      finalMessageOnly: true,
+    });
+
+    expect(spies.agentManager.walkTimelineBack).not.toHaveBeenCalled();
+    expect(spies.agentManager.getLastAssistantMessage).toHaveBeenCalledWith("final-msg-agent");
+    expect(response.structuredContent).toEqual({
+      agentId: "final-msg-agent",
+      updateCount: 4,
+      currentModeId: "auto",
+      content: "VERDICT: PASSED\nFull detailed review body.",
+    });
+
+    spies.agentManager.getLastAssistantMessage.mockResolvedValue(null);
+    const emptyResp = await invokeToolWithParsedInput(tool, {
+      agentId: "final-msg-agent",
+      finalMessageOnly: true,
+    });
+    expect(emptyResp.structuredContent).toEqual({
+      agentId: "final-msg-agent",
+      updateCount: 4,
+      currentModeId: "auto",
+      content: "No assistant message to display.",
+    });
+  });
 });
 
 it("rejects hidden agent-worktree placement and directs callers to workspace creation", async () => {
@@ -10167,8 +10958,27 @@ describe("agent tool shortId prefix resolution (#8556)", () => {
       const archiveResult = await registeredTool(server, "archive_agent").handler({
         agentId: childShortId,
       });
-      expect(archiveResult.structuredContent).toEqual({ success: true });
+      expect(archiveResult.structuredContent).toMatchObject({ success: true, agentId: childId });
       expect((await storage.get(childId))?.archivedAt).toBeTruthy();
+
+      await storage.upsert(
+        createStoredRecord({
+          id: storedOnlyId,
+          provider: "claude",
+          cwd: existingCwd,
+          // This private restore case models a legacy record without a workspace binding.
+          workspaceId: undefined,
+          archivedAt: "2026-12-07T00:00:00.000Z",
+        }),
+      );
+      const unarchiveResult = await registeredTool(server, "unarchive_agent").handler({
+        agentId: storedShortId,
+      });
+      expect(unarchiveResult.structuredContent).toMatchObject({
+        success: true,
+        agentId: storedOnlyId,
+      });
+      expect((await storage.get(storedOnlyId))?.archivedAt).toBeNull();
 
       const killResult = await registeredTool(server, "kill_agent").handler({
         agentId: parentId.slice(0, 7),
@@ -10243,3 +11053,348 @@ describe("agent tool shortId prefix resolution (#8556)", () => {
     }
   });
 });
+
+const archiveTargetId = "d077b491-1111-4222-8333-444444444444";
+
+describe("cross-host archive MCP boundaries", () => {
+  async function fixture(locked = false) {
+    const deps = createTestDeps();
+    const remote = new DaemonClient({ url: "ws://unused.invalid", clientId: "archive-fixture" });
+    const archive = vi.spyOn(remote, "archiveAgent");
+    const recordRoute = vi.fn();
+    const server = await createAgentMcpServer({
+      ...deps,
+      providerSnapshotManager:
+        new BoundaryProviderSnapshotManagerFake() as unknown as ProviderSnapshotManager,
+      serverId: "srv_origin",
+      callerAgentId: locked ? "locked-caller" : undefined,
+      resolveCallerContext: locked ? () => ({ lockedCwd: REPO_CWD }) : undefined,
+      hosts: () => ({
+        directory: async () => {
+          throw new Error("Directory should not be needed");
+        },
+        use: async (_serverId, action) => {
+          recordRoute(_serverId);
+          return action(remote);
+        },
+      }),
+      logger: createTestLogger(),
+    });
+    const client = await connectInMemoryMcpClient(server);
+    return { deps, remote, archive, recordRoute, server, client };
+  }
+
+  it.each(["DAEMON_CONNECTION_LOST", "DAEMON_REQUEST_TIMEOUT"] as const)(
+    "reports an unknown archive outcome for %s without retry",
+    async (code) => {
+      const f = await fixture();
+      f.archive.mockRejectedValue(new DaemonConnectionError("Lost archive response", code));
+      try {
+        const result = await f.client.callTool({
+          name: "archive_agent",
+          arguments: { serverId: "srv_destination", agentId: archiveTargetId },
+        });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          serverId: "srv_destination",
+          agentId: archiveTargetId,
+          code,
+          outcome: "unknown",
+        });
+        expect(JSON.stringify(result)).toContain("get_agent_status");
+        expect(f.archive).toHaveBeenCalledExactlyOnceWith(archiveTargetId);
+        expect(f.deps.spies.agentManager.archiveAgent).not.toHaveBeenCalled();
+      } finally {
+        await f.client.close();
+        await f.server.close();
+        await f.remote.close();
+      }
+    },
+  );
+
+  it.each(["archive_agent", "unarchive_agent"] as const)(
+    "rejects remote prefix for %s before mutation",
+    async (name) => {
+      const f = await fixture();
+      const unarchive = vi.spyOn(f.remote, "unarchiveAgentWithReceipt");
+      try {
+        const result = await f.client.callTool({
+          name,
+          arguments: { serverId: "srv_destination", agentId: archiveTargetId.slice(0, 7) },
+        });
+        expect(result.isError).toBe(true);
+        expect(JSON.stringify(result)).toContain("full agent UUID");
+        expect(f.archive).not.toHaveBeenCalled();
+        expect(unarchive).not.toHaveBeenCalled();
+      } finally {
+        await f.client.close();
+        await f.server.close();
+        await f.remote.close();
+      }
+    },
+  );
+
+  it("preserves a destination RPC refusal without reporting success", async () => {
+    const f = await fixture();
+    f.archive.mockRejectedValue(
+      Object.assign(new Error("Denied by destination"), { code: "access_denied" }),
+    );
+    try {
+      const result = await f.client.callTool({
+        name: "archive_agent",
+        arguments: { serverId: "srv_destination", agentId: archiveTargetId },
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        serverId: "srv_destination",
+        agentId: archiveTargetId,
+        code: "access_denied",
+      });
+      expect(result.structuredContent).not.toHaveProperty("outcome");
+      expect(f.archive).toHaveBeenCalledTimes(1);
+      expect(f.deps.spies.agentManager.archiveAgent).not.toHaveBeenCalled();
+    } finally {
+      await f.client.close();
+      await f.server.close();
+      await f.remote.close();
+    }
+  });
+
+  it("rejects a directory-restricted caller before opening a remote archive route", async () => {
+    const f = await fixture(true);
+    try {
+      const result = await f.client.callTool({
+        name: "archive_agent",
+        arguments: { serverId: "srv_destination", agentId: archiveTargetId },
+      });
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result)).toContain("restricted to its local working directory");
+      expect(f.recordRoute).not.toHaveBeenCalled();
+      expect(f.deps.spies.agentManager.archiveAgent).not.toHaveBeenCalled();
+    } finally {
+      await f.client.close();
+      await f.server.close();
+      await f.remote.close();
+    }
+  });
+});
+
+describe("pure unarchive MCP routing boundaries", () => {
+  async function fixture(options: { locked?: boolean; disabled?: boolean } = {}) {
+    const deps = createTestDeps();
+    const remote = new DaemonClient({ url: "ws://unused.invalid", clientId: "unarchive-fixture" });
+    const unarchive = vi.spyOn(remote, "unarchiveAgentWithReceipt");
+    const recordRoute = vi.fn();
+    const server = await createAgentMcpServer({
+      ...deps,
+      providerSnapshotManager:
+        new BoundaryProviderSnapshotManagerFake() as unknown as ProviderSnapshotManager,
+      serverId: "srv_origin",
+      callerAgentId: options.locked ? "locked-caller" : undefined,
+      resolveCallerContext: options.locked ? () => ({ lockedCwd: REPO_CWD }) : undefined,
+      paseoToolPolicy: options.disabled ? { disabledTools: ["unarchive_agent"] } : undefined,
+      hosts: () => ({
+        directory: async () => {
+          throw new Error("Directory should not be needed");
+        },
+        use: async (serverId, action) => {
+          recordRoute(serverId);
+          return action(remote);
+        },
+      }),
+      logger: createTestLogger(),
+    });
+    const client = await connectInMemoryMcpClient(server);
+    return { remote, unarchive, recordRoute, server, client };
+  }
+  it.each(["DAEMON_CONNECTION_LOST", "DAEMON_REQUEST_TIMEOUT"] as const)(
+    "keeps %s unknown without replay",
+    async (code) => {
+      const f = await fixture();
+      f.unarchive.mockRejectedValue(new DaemonConnectionError("Lost response", code));
+      try {
+        const response = await f.client.callTool({
+          name: "unarchive_agent",
+          arguments: { serverId: "srv_destination", agentId: archiveTargetId },
+        });
+        expect(response.isError).toBe(true);
+        expect(response.structuredContent).toMatchObject({
+          serverId: "srv_destination",
+          agentId: archiveTargetId,
+          code,
+          outcome: "unknown",
+        });
+        expect(JSON.stringify(response)).toContain("get_agent_status");
+        expect(f.unarchive).toHaveBeenCalledExactlyOnceWith(archiveTargetId);
+      } finally {
+        await f.client.close();
+        await f.server.close();
+        await f.remote.close();
+      }
+    },
+  );
+  it("rejects a directory-restricted remote call before route acquisition", async () => {
+    const f = await fixture({ locked: true });
+    try {
+      const response = await f.client.callTool({
+        name: "unarchive_agent",
+        arguments: { serverId: "srv_destination", agentId: archiveTargetId },
+      });
+      expect(response.isError).toBe(true);
+      expect(JSON.stringify(response)).toContain("restricted to its local working directory");
+      expect(f.recordRoute).not.toHaveBeenCalled();
+      expect(f.unarchive).not.toHaveBeenCalled();
+    } finally {
+      await f.client.close();
+      await f.server.close();
+      await f.remote.close();
+    }
+  });
+  it("reports a missing change receipt as unknown without replay", async () => {
+    const f = await fixture();
+    f.unarchive.mockResolvedValue({ requestId: "restore", agentId: archiveTargetId, error: null });
+    try {
+      const response = await f.client.callTool({
+        name: "unarchive_agent",
+        arguments: { serverId: "srv_destination", agentId: archiveTargetId },
+      });
+      expect(response.isError).toBe(true);
+      expect(response.structuredContent).toMatchObject({
+        serverId: "srv_destination",
+        agentId: archiveTargetId,
+        outcome: "unknown",
+      });
+      expect(f.unarchive).toHaveBeenCalledExactlyOnceWith(archiveTargetId);
+    } finally {
+      await f.client.close();
+      await f.server.close();
+      await f.remote.close();
+    }
+  });
+  it("refuses a destination without pure-unarchive capability instead of refreshing it", async () => {
+    const f = await fixture();
+    f.unarchive.mockRestore();
+    vi.spyOn(f.remote, "hostFeatures").mockReturnValue({});
+    const refresh = vi.spyOn(f.remote, "refreshAgent");
+    try {
+      const response = await f.client.callTool({
+        name: "unarchive_agent",
+        arguments: { serverId: "srv_destination", agentId: archiveTargetId },
+      });
+      expect(response.isError).toBe(true);
+      expect(JSON.stringify(response)).toContain("Update the host");
+      expect(response.structuredContent).toMatchObject({
+        serverId: "srv_destination",
+        agentId: archiveTargetId,
+      });
+      expect(refresh).not.toHaveBeenCalled();
+      expect(f.recordRoute).toHaveBeenCalledExactlyOnceWith("srv_destination");
+    } finally {
+      await f.client.close();
+      await f.server.close();
+      await f.remote.close();
+    }
+  });
+  it("does not expose or execute a policy-disabled unarchive tool", async () => {
+    const f = await fixture({ disabled: true });
+    try {
+      expect((await f.client.listTools()).tools.map((tool) => tool.name)).not.toContain(
+        "unarchive_agent",
+      );
+      await expect(
+        f.client.callTool({
+          name: "unarchive_agent",
+          arguments: { serverId: "srv_destination", agentId: archiveTargetId },
+        }),
+      ).rejects.toThrow("Tool unarchive_agent not found");
+      expect(f.recordRoute).not.toHaveBeenCalled();
+      expect(f.unarchive).not.toHaveBeenCalled();
+    } finally {
+      await f.client.close();
+      await f.server.close();
+      await f.remote.close();
+    }
+  });
+});
+
+describe("cross-host list_profiles MCP boundary", () => {
+  it("selects only the requested host and never substitutes local profiles on config errors", async () => {
+    const remote = new DaemonClient({ url: "ws://unused.invalid", clientId: "profile-fixture" });
+    const read = vi.spyOn(remote, "getDaemonConfig");
+    const local = { id: "same", name: "Local", provider: "codex" };
+    const profile = { ...local, name: "Remote", options: { speed: "fast" } };
+    const localStore = daemonConfigStoreStub([local]);
+    const route = vi.fn();
+    const server = await createAgentMcpServer({
+      ...createTestDeps(),
+      serverId: "srv_a",
+      daemonConfigStore: localStore,
+      providerSnapshotManager: createOpenCodeManager().manager,
+      logger: createTestLogger(),
+      hosts: () => ({
+        directory: async () => {
+          throw new Error("Unexpected directory lookup");
+        },
+        use: async (id, action) => {
+          route(id);
+          return action(remote);
+        },
+      }),
+    });
+    const client = await connectInMemoryMcpClient(server);
+    try {
+      const tool = (await client.listTools()).tools.find((t) => t.name === "list_profiles")!;
+      expect(tool.inputSchema.properties).toHaveProperty("serverId");
+      expect(tool).not.toHaveProperty("outputSchema");
+      const list = (serverId?: string) =>
+        client.callTool({ name: "list_profiles", arguments: { serverId } });
+      for (const selector of [undefined, "srv_a"]) {
+        expect((await list(selector)).structuredContent).toEqual({
+          serverId: "srv_a",
+          profiles: [local],
+        });
+      }
+      expect(route).not.toHaveBeenCalled();
+      read.mockResolvedValueOnce({
+        requestId: "cfg",
+        config: { ...daemonConfigStoreStub([profile]).get(), usage: { enabled: false } },
+      });
+      expect((await list("srv_b")).structuredContent).toEqual({
+        serverId: "srv_b",
+        profiles: [{ ...profile, featureValues: profile.options }],
+      });
+      expect(route).toHaveBeenCalledExactlyOnceWith("srv_b");
+      read.mockRejectedValueOnce(
+        Object.assign(new Error("daemon.read denied"), { code: "access_denied" }),
+      );
+      const denied = await list("srv_b");
+      expect(denied.isError).toBe(true);
+      expect(denied.structuredContent).toMatchObject({ serverId: "srv_b", code: "access_denied" });
+      expect(denied.structuredContent).not.toHaveProperty("profiles");
+      read.mockRejectedValueOnce(new Error("config unavailable"));
+      const failed = await list("srv_b");
+      expect(failed.isError).toBe(true);
+      expect(failed.structuredContent).toEqual({ serverId: "srv_b", error: "config unavailable" });
+    } finally {
+      await client.close();
+      await server.close();
+      await remote.close();
+    }
+  });
+});
+
+function stubBoundedAgentRecords(
+  storage: ReturnType<typeof buildAgentStorageSpies>,
+  records: StoredAgentRecord[],
+) {
+  const loadRecords = async () => records;
+  storage.queryRows.mockImplementation(async (query) =>
+    queryStubAgents(loadRecords, (table) => table.queryRows(query)),
+  );
+  storage.countByWorkspace.mockImplementation(async (filter) =>
+    queryStubAgents(loadRecords, (table) => table.countByWorkspace(filter)),
+  );
+  storage.getMany.mockImplementation(async (ids) =>
+    queryStubAgents(loadRecords, (table) => table.getMany(ids)),
+  );
+}

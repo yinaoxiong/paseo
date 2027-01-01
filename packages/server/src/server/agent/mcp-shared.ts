@@ -12,6 +12,7 @@ import { curateAgentActivity } from "./activity-curator.js";
 import type { AgentStorage, StoredAgentRecord } from "./agent-storage.js";
 import { serializeAgentSnapshot } from "../messages.js";
 import { parseProviderModel } from "@getpaseo/protocol/provider-model";
+import { PaseoToolInputError } from "./tools/types.js";
 
 export const CreateAgentSettingsInputSchema = z
   .object({
@@ -257,6 +258,34 @@ export async function serializeSnapshotWithMetadata(
 export function parseDurationString(input: string): number {
   // Agent tools also accept whitespace between complete duration parts.
   return parseDuration(input.replace(/([a-z])\s+(?=\d)/g, "$1"));
+}
+
+export function normalizeMcpAgentLabels(
+  labels: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+  if (labels === undefined) {
+    return undefined;
+  }
+  const normalized: Record<string, string> = {};
+  for (const [rawKey, value] of Object.entries(labels)) {
+    let key = rawKey;
+    if (rawKey.length >= 2 && rawKey.startsWith('"') && rawKey.endsWith('"')) {
+      const unwrapped = rawKey.slice(1, -1);
+      if (unwrapped.length > 0 && !unwrapped.includes('"')) {
+        key = unwrapped;
+      }
+    }
+    if (Object.hasOwn(normalized, key) && normalized[key] !== value) {
+      throw new PaseoToolInputError(`Conflicting label values for "${key}"`);
+    }
+    Object.defineProperty(normalized, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return normalized;
 }
 
 export { toScheduleSummary } from "../schedule/store.js";

@@ -9,7 +9,7 @@ Paseo is a remote daemon that manages coding agents, terminals. Control it throu
 
 Call `list_hosts` to discover the calling daemon (`self`) and its registered destinations (`hosts`). Use a destination's `serverId` for tool calls; labels are display names.
 
-`create_workspace`, `list_workspaces`, `inspect_workspace`, `update_workspace`, `create_agent`, `send_agent_prompt`, `subscribe_agent`, `unsubscribe_agent`, `get_agent_status`, `get_agent_activity`, and `list_agents` accept `serverId`. Omit it for the calling daemon. Other MCP tools operate on the calling daemon.
+`create_workspace`, `list_workspaces`, `inspect_workspace`, `update_workspace`, `create_agent`, `send_agent_prompt`, `subscribe_agent`, `unsubscribe_agent`, `get_agent_status`, `get_agent_activity`, `list_agents`, `archive_agent`, `unarchive_agent`, and `list_profiles` accept `serverId`. Omit it for the calling daemon. Other MCP tools operate on the calling daemon.
 
 Keep an agent's `{ serverId, agentId }` together. For example, call `send_agent_prompt` with:
 
@@ -80,7 +80,7 @@ paseo script stop <name> [--cwd <path> | --workspace <workspace-id>]
 
 **`create_agent`** — required: `title`, `provider` (`<provider>/<model>`), `initialPrompt`. Optional: `workspaceId`, `detached`, `subscribe`, `settings`, `labels`. Returns `{ agentId, workspaceId, detached, subscribed, guidance, … }`.
 
-Choose a model available in the target workspace. `list_profiles` reads the calling daemon’s profiles. `list_models` uses the calling agent’s working directory, even when you plan to pass a different `workspaceId` to `create_agent`. For workspace-specific models, call `list_models` from an agent in the target workspace.
+Choose a model available in the target workspace. Pass the target `serverId` to `list_profiles` when launching on a connected host (omit it for the calling daemon). `list_models` uses the calling agent’s working directory, even when you plan to pass a different `workspaceId` to `create_agent`. For workspace-specific models, call `list_models` from an agent in the target workspace.
 
 For remote launches, `paseo --host <endpoint> provider models <provider>` lists the destination daemon’s global catalog. This requires direct CLI access to the endpoint. A registered `serverId` alone is insufficient. The global list can omit workspace models or include models unavailable there.
 
@@ -126,7 +126,7 @@ A steer the agent has not read is lost if its turn stops or is interrupted, alon
 
 ## Agent profiles and provider discovery
 
-**`list_profiles`** — named launch bundles configured by the human. Before choosing how to launch a delegated agent, call this tool and read every profile's `notes`. When usage reporting is enabled, matching profiles reference the top-level `usage` map through `usageReportIds`; consider quota, balances, reset times, and staleness when choosing. Pick a named profile the user requested, or the profile whose notes best match the work.
+**`list_profiles`** — named launch bundles configured by the human. Pass the same `serverId` you plan to use for `create_agent`. If the destination cannot report usage, its profiles still apply. Before choosing how to launch a delegated agent, call this tool and read every profile's `notes`. When usage reporting is enabled, matching profiles reference the top-level `usage` map through `usageReportIds`; consider quota, balances, reset times, and staleness when choosing. Pick a named profile the user requested, or the profile whose notes best match the work.
 
 There is no `profile` parameter on `create_agent`. Materialize the selected profile into the call:
 

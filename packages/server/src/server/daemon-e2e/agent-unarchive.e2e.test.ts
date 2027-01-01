@@ -107,7 +107,7 @@ test("unarchiveAgent restores an archived agent without close/respawn/history-re
     for (const { provider, nativeArchive } of providers) {
       const stat = metrics[provider]!;
       const created = await client.createAgent({
-        config: { provider, cwd },
+        config: { provider, cwd, title: `unarchive-${provider}` },
       });
 
       // Idempotent on already-active agent: no close, no respawn, no native archive call.
@@ -139,12 +139,15 @@ test("unarchiveAgent restores an archived agent without close/respawn/history-re
         }
       });
 
-      // Lightweight unarchive: no closeAgentRuntime, no resumeSession/createSession respawn.
-      await client.unarchiveAgent(created.id);
+      // Restore only Paseo metadata. Never launch a native provider for an unarchive request.
+      await expect(client.unarchiveAgentWithReceipt(created.id)).resolves.toMatchObject({
+        changed: true,
+        archivedAt: null,
+      });
       expect(stat.closeCalls).toBe(1);
       expect(stat.resumeCalls).toBe(0);
       expect(stat.createCalls).toBe(1);
-      expect(stat.nativeUnarchiveCalls).toBe(nativeArchive ? 1 : 0);
+      expect(stat.nativeUnarchiveCalls).toBe(0);
 
       await expect
         .poll(() =>
@@ -156,15 +159,19 @@ test("unarchiveAgent restores an archived agent without close/respawn/history-re
       unsub();
 
       // Idempotent when called again on now-active closed agent.
-      await client.unarchiveAgent(created.id);
+      await expect(client.unarchiveAgentWithReceipt(created.id)).resolves.toMatchObject({
+        changed: false,
+        archivedAt: null,
+      });
       expect(stat.closeCalls).toBe(1);
       expect(stat.resumeCalls).toBe(0);
-      expect(stat.nativeUnarchiveCalls).toBe(nativeArchive ? 1 : 0);
+      expect(stat.nativeUnarchiveCalls).toBe(0);
 
       // Follow-up prompt cleanly lazy-resumes without refresh_agent_request.
       await client.sendMessage(created.id, `turn-2-${provider}`);
       await client.waitForFinish(created.id, 10_000);
       expect(stat.resumeCalls).toBe(1);
+      expect(stat.nativeUnarchiveCalls).toBe(nativeArchive ? 1 : 0);
       expect(stat.prompts).toEqual([`turn-1-${provider}`, `turn-2-${provider}`]);
     }
   } finally {

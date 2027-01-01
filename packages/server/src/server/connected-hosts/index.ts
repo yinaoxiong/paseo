@@ -220,28 +220,36 @@ export class ConnectedHosts {
           "invalid_connection",
           "Identity replacement requires a replacement connection",
         );
-      const row: Saved = {
-        ...previous,
+      const changes: Partial<Saved> = {
         ...(patch.label !== undefined ? { label: patch.label } : {}),
         ...(patch.metadata !== undefined ? { metadata: patch.metadata } : {}),
         ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
       };
       if (patch.connection !== undefined) {
-        row.connection = patch.connection;
-        row.targetDescription = parseHostTarget(patch.connection).description;
+        changes.connection = patch.connection;
+        changes.targetDescription = parseHostTarget(patch.connection).description;
       }
-      if (patch.replaceIdentity) row.serverId = null;
+      if (patch.replaceIdentity) {
+        changes.serverId = null;
+        changes.lastOnlineAt = null;
+      }
       const restart =
         patch.connection !== undefined || patch.enabled !== undefined || patch.replaceIdentity;
+      const row = { ...previous, ...changes };
       if (restart) {
-        row.status = row.enabled ? "connecting" : "disabled";
-        row.error = null;
-        row.nextRetryAt = null;
+        Object.assign(changes, {
+          status: row.enabled ? "connecting" : "disabled",
+          error: null,
+          nextRetryAt: null,
+        });
+        Object.assign(row, changes);
       }
       const rows = this.rows.map((entry) => (entry === previous ? row : entry));
       await this.persist(rows);
       if (restart) this.stop(id, row.enabled ? "host_offline" : "host_disabled");
-      Object.assign(previous, row);
+      // Only apply requested changes: connection events may have advanced the
+      // live state while the atomic write was in flight.
+      Object.assign(previous, changes);
       this.rows = rows.map((entry) => (entry === row ? previous : entry));
       if (restart) this.start(previous);
       this.changed();
@@ -314,63 +322,74 @@ export class ConnectedHosts {
       },
     };
     this.live.set(row.registrationId, live);
-    const accept = async () => {
+    let generation = 0;
+    const accept = async (epoch: number) => {
+      const info = client.getLastServerInfoMessage();
+      const current = () =>
+        !stopped &&
+        generation === epoch &&
+        client.isConnected &&
+        client.getLastServerInfoMessage() === info;
       try {
-        const info = client.getLastServerInfoMessage();
-        if (!info) throw new HostError("host_offline", "No daemon identity received");
-        if (row.serverId && info.serverId !== row.serverId)
-          throw new HostError(
-            "server_id_mismatch",
-            "Daemon identity changed. Verify the destination and explicitly replace its identity.",
+        // Identity checks and writes share management's queue. A previous
+        // handshake must neither reject nor admit a later transport generation.
+        await this.mutate(async () => {
+          if (!current()) return;
+          if (!info) throw new HostError("host_offline", "No daemon identity received");
+          if (row.serverId && info.serverId !== row.serverId)
+            throw new HostError(
+              "server_id_mismatch",
+              "Daemon identity changed. Verify the destination and explicitly replace its identity.",
+            );
+          if (info.serverId === this.self.serverId)
+            throw new HostError(
+              "self_host",
+              "This connection reaches this daemon. Remove it or replace the connection.",
+            );
+          const duplicate = this.rows.some(
+            (entry) => entry !== row && entry.serverId === info.serverId,
           );
-        if (!row.serverId)
-          await this.mutate(async () => {
-            if (stopped) return;
+          if (duplicate)
+            throw new HostError("duplicate_host", "Another registration already owns this daemon");
+          if (info.features?.connectedHosts !== true || info.features?.hostMultiplexing !== true)
+            throw new HostError(
+              "unsupported_capability",
+              "Update the destination daemon to use connected hosts; retrying automatically.",
+            );
+          if (!row.serverId) {
             const discovered = { ...row, serverId: info.serverId };
             await this.persist(this.rows.map((entry) => (entry === row ? discovered : entry)));
+            // The next handshake must match the committed identity even if this one disconnected.
             row.serverId = info.serverId;
-          });
-        if (info.serverId === this.self.serverId)
-          throw new HostError(
-            "self_host",
-            "This connection reaches this daemon. Remove it or replace the connection.",
-          );
-        if (this.rows.find((entry) => entry.serverId === info.serverId) !== row)
-          throw new HostError(
-            "duplicate_host",
-            "Another registration already owns this daemon. Remove the duplicate registration.",
-          );
-        if (info.features?.connectedHosts !== true || info.features?.hostMultiplexing !== true)
-          throw new HostError(
-            "unsupported_capability",
-            "Update the destination daemon to use connected hosts; retrying automatically.",
-          );
-        // Pin and persist under the same writer as management to prevent discovery races.
-        await this.mutate(async () => {
-          if (stopped) return;
-          if (this.rows.find((entry) => entry.serverId === info.serverId) !== row)
-            throw new HostError("duplicate_host", "Another registration already owns this daemon");
+            if (!current()) {
+              this.changed();
+              return;
+            }
+          }
           const next = {
             ...row,
-            serverId: info.serverId,
             status: "online" as const,
             lastOnlineAt: new Date().toISOString(),
             error: null,
             nextRetryAt: null,
           };
           await this.persist(this.rows.map((entry) => (entry === row ? next : entry)));
-          if (stopped || client.getLastServerInfoMessage() !== info || !client.isConnected) return;
-          Object.assign(row, next);
-          live.accepted = true;
-          live.version = info.version ?? null;
-          live.permissions = info.permissions ? [...info.permissions] : undefined;
-          live.connectedAt = next.lastOnlineAt;
-          attempts = 0;
-          this.logger?.info({ registrationId: row.registrationId }, "Connected host is online");
+          // This validated handshake is historical even if a disconnect arrived
+          // during persistence; it cannot restore current availability.
+          row.lastOnlineAt = next.lastOnlineAt;
+          if (current()) {
+            Object.assign(row, next);
+            live.accepted = true;
+            live.version = info.version ?? null;
+            live.permissions = info.permissions ? [...info.permissions] : undefined;
+            live.connectedAt = next.lastOnlineAt;
+            attempts = 0;
+            this.logger?.info({ registrationId: row.registrationId }, "Connected host is online");
+          }
           this.changed();
         });
       } catch (error) {
-        if (stopped) return;
+        if (!current()) return;
         row.error = connectionFailure(error, client.helloRejection !== null) ?? {
           code: "host_offline",
           message: "Host connection failed",
@@ -388,12 +407,13 @@ export class ConnectedHosts {
     };
     client.subscribeConnectionStatus((state) => {
       if (stopped || row.status === "error") return;
+      generation++;
       live.accepted = false;
       live.version = null;
       live.permissions = undefined;
       live.connectedAt = null;
       if (state.status === "connected") {
-        void accept();
+        void accept(generation);
         return;
       }
       for (const route of this.routes)

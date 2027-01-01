@@ -832,3 +832,286 @@ test("queryAgentHistory decodes only page winners, and never a subagent or looka
   expect(decoded).toEqual(["root-a", "root-b"]);
   database.close();
 });
+
+test("queryAgents filters by exact agentIds while respecting archived and background visibility", async () => {
+  const idHome = await mkdtemp(join(tmpdir(), "paseo-dir-agent-ids-"));
+  try {
+    const idStorage = new AgentStorage(idHome, createTestLogger());
+    const wsMap = new Map<string, PersistedWorkspaceRecord>([
+      ["wks_visible", workspace("wks_visible", false)],
+      ["wks_bg", workspace("wks_bg", true)],
+    ]);
+    const ws = workspacesStub([...wsMap.values()]);
+    const baseRecord = {
+      provider: "codex",
+      cwd: idHome,
+      createdAt: NOW,
+      labels: {},
+      lastStatus: "idle" as const,
+    };
+    await idStorage.upsert({
+      ...baseRecord,
+      id: "ag-active-1",
+      workspaceId: "wks_visible",
+      title: "Active One",
+      updatedAt: "2026-04-06T12:00:00.000Z",
+    });
+    await idStorage.upsert({
+      ...baseRecord,
+      id: "ag-active-2",
+      workspaceId: "wks_visible",
+      title: "Active Two",
+      updatedAt: "2026-04-06T11:00:00.000Z",
+    });
+    await idStorage.upsert({
+      ...baseRecord,
+      id: "ag-archived-1",
+      workspaceId: "wks_visible",
+      title: "Archived One",
+      archivedAt: "2026-04-06T10:00:00.000Z",
+      updatedAt: "2026-04-06T10:00:00.000Z",
+    });
+    await idStorage.upsert({
+      ...baseRecord,
+      id: "ag-bg-ws",
+      workspaceId: "wks_bg",
+      title: "In Background Workspace",
+      updatedAt: "2026-04-06T09:00:00.000Z",
+    });
+    await idStorage.upsert({
+      ...baseRecord,
+      id: "ag-internal",
+      workspaceId: "wks_visible",
+      internal: true,
+      title: "Internal Helper",
+      updatedAt: "2026-04-06T08:00:00.000Z",
+    });
+
+    const dir = new AgentDirectory({
+      manager: { listAgents: () => [], listBusyAgentIds: () => [] },
+      storage: idStorage,
+      workspaces: ws,
+      resolveProjectPlacement: async () => null,
+      projectLive: () => {
+        throw new Error("No live agents");
+      },
+      projectStored: (record) => projectTestStoredAgent(record, { validProviders: ["codex"] }),
+      isProviderVisible: () => true,
+      registeredProviders: () => ["codex"],
+    });
+
+    const defaultVisibility = await dir.queryAgents({
+      agentIds: [
+        "ag-active-1",
+        " ag-active-1 ",
+        "ag-archived-1",
+        "ag-bg-ws",
+        "ag-internal",
+        "ag-active",
+        "missing-id",
+      ],
+    });
+    expect(defaultVisibility.totalCount).toBe(1);
+    expect(defaultVisibility.entries.map((entry) => entry.agent.id)).toEqual(["ag-active-1"]);
+
+    const withArchivedAndBg = await dir.queryAgents({
+      agentIds: ["ag-active-1", "ag-archived-1", "ag-bg-ws", "ag-internal"],
+      includeArchived: true,
+      includeBackground: true,
+    });
+    expect(withArchivedAndBg.totalCount).toBe(3);
+    expect(withArchivedAndBg.entries.map((entry) => entry.agent.id).sort()).toEqual([
+      "ag-active-1",
+      "ag-archived-1",
+      "ag-bg-ws",
+    ]);
+
+    const emptyAfterTrim = await dir.queryAgents({ agentIds: ["   "] });
+    expect(emptyAfterTrim.totalCount).toBe(0);
+    expect(emptyAfterTrim.entries).toEqual([]);
+  } finally {
+    await rm(idHome, { recursive: true, force: true });
+  }
+});
+
+test("bounded history with database time sorts enforces agentIds across live/archived agents, pagination, empty set, and matches title sort", async () => {
+  const scanHome = await mkdtemp(join(tmpdir(), "paseo-dir-scan-agent-ids-"));
+  const database = openDaemonDatabase({
+    path: ":memory:",
+    modules: [agentStorageSchema],
+    logger: createTestLogger(),
+  });
+  try {
+    const scanStorage = new AgentStorage(scanHome, createTestLogger(), { database });
+    const decoded: string[] = [];
+    const table = new AgentStorageTable(database, (json, id) => {
+      decoded.push(id);
+      return parseStoredAgentRecord(JSON.parse(json));
+    });
+
+    const mkStored = (
+      id: string,
+      title: string,
+      createdAt: string,
+      updatedAt: string,
+      archivedAt?: string,
+    ): StoredAgentRecord => ({
+      id,
+      provider: "codex",
+      cwd: scanHome,
+      workspaceId: "open",
+      title,
+      createdAt,
+      updatedAt,
+      ...(archivedAt ? { archivedAt } : {}),
+      lastStatus: "idle",
+      labels: {},
+    });
+
+    await scanStorage.upsert(
+      mkStored(
+        "arch-a",
+        "Bravo",
+        "2026-04-01T01:00:00.000Z",
+        "2026-04-06T03:00:00.000Z",
+        "2026-04-06T10:00:00.000Z",
+      ),
+    );
+    await scanStorage.upsert(
+      mkStored(
+        "arch-b",
+        "Alpha",
+        "2026-04-02T01:00:00.000Z",
+        "2026-04-06T04:00:00.000Z",
+        "2026-04-06T11:00:00.000Z",
+      ),
+    );
+    await scanStorage.upsert(
+      mkStored(
+        "arch-c",
+        "Charlie",
+        "2026-04-03T01:00:00.000Z",
+        "2026-04-06T05:00:00.000Z",
+        "2026-04-06T12:00:00.000Z",
+      ),
+    );
+    await scanStorage.upsert(
+      mkStored("stored-active-a", "Delta", "2026-04-04T01:00:00.000Z", "2026-04-06T06:00:00.000Z"),
+    );
+    await scanStorage.upsert(
+      mkStored("stored-active-b", "Echo", "2026-04-05T01:00:00.000Z", "2026-04-06T07:00:00.000Z"),
+    );
+
+    const liveKeep = mkStored(
+      "live-keep",
+      "Foxtrot",
+      "2026-04-06T01:00:00.000Z",
+      "2026-04-06T08:00:00.000Z",
+    );
+    const liveDrop = mkStored(
+      "live-drop",
+      "Golf",
+      "2026-04-06T02:00:00.000Z",
+      "2026-04-06T09:00:00.000Z",
+    );
+    await scanStorage.upsert(liveKeep);
+    await scanStorage.upsert(liveDrop);
+
+    const dir = await historyDirectory({
+      live: [liveKeep, liveDrop],
+      storage: {
+        get: async (id) => table.get(id),
+        getMany: async (ids) => table.getMany(ids),
+        queryRows: async (query) => table.queryRows(query),
+        countByWorkspace: async (filter) => table.countByWorkspace(filter),
+        listActive: () => scanStorage.listActive(),
+        listByWorkspaces: (ids) => scanStorage.listByWorkspaces(ids),
+        lastUserMessageAtByWorkspace: (ids) => scanStorage.lastUserMessageAtByWorkspace(ids),
+      },
+    });
+
+    const collect = async (
+      filter: QueryAgentHistoryInput,
+      sort: QueryAgentHistoryInput["sort"],
+      limit = 1,
+    ) => {
+      const ids: string[] = [];
+      let cursor: string | undefined;
+      do {
+        const page = await dir.queryAgentHistory({ ...filter, sort, cursor, limit });
+        ids.push(...page.entries.map(({ agent }) => agent.id));
+        expect(page.hasMore).toBe(Boolean(page.nextCursor));
+        cursor = page.nextCursor ?? undefined;
+        expect(ids.length).toBeLessThanOrEqual(7);
+      } while (cursor);
+      return ids;
+    };
+
+    // 1. Empty agentIds short-circuits on database time sort without decoding any rows
+    expect(
+      await collect({ includeArchived: true, agentIds: [] }, [
+        { key: "updated_at", direction: "desc" },
+      ]),
+    ).toEqual([]);
+    expect(decoded).toEqual([]);
+
+    // 2. Archived-only time sorts filter by agentIds across pages (limit=1)
+    expect(
+      await collect(
+        { archivedOnly: true, excludeSubagents: true, agentIds: ["arch-a", "arch-c"] },
+        [{ key: "updated_at", direction: "desc" }],
+        1,
+      ),
+    ).toEqual(["arch-c", "arch-a"]);
+    expect(
+      await collect(
+        { archivedOnly: true, agentIds: ["arch-a", "arch-c"] },
+        [{ key: "archived_at", direction: "asc" }],
+        1,
+      ),
+    ).toEqual(["arch-a", "arch-c"]);
+    expect(
+      await collect(
+        { archivedOnly: true, agentIds: ["arch-a"] },
+        [{ key: "created_at", direction: "desc" }],
+        1,
+      ),
+    ).toEqual(["arch-a"]);
+    expect(decoded).toEqual(["arch-c", "arch-a", "arch-a", "arch-c", "arch-a"]);
+
+    // 3. Mixed live + stored active + archived set matches non-time title sort exactly
+    const mixedIds = ["live-keep", "stored-active-a", "arch-a"];
+    const page = await dir.queryAgents({
+      agentIds: [...mixedIds, " live-keep "],
+      includeArchived: true,
+      limit: 1,
+    });
+    expect(page.totalCount).toBe(3);
+    expect(page.entries.map(({ agent }) => agent.id)).toEqual(["live-keep"]);
+    const ranked = await dir.queryAgents({ agentIds: ["stored-active-a"], query: "Delta" });
+    expect(ranked.totalCount).toBe(1);
+    expect(ranked.entries.map(({ agent }) => agent.id)).toEqual(["stored-active-a"]);
+    const byUpdated = await collect(
+      { includeArchived: true, agentIds: mixedIds },
+      [{ key: "updated_at", direction: "desc" }],
+      1,
+    );
+    const byCreated = await collect(
+      { includeArchived: true, agentIds: mixedIds },
+      [{ key: "created_at", direction: "asc" }],
+      1,
+    );
+    const byTitle = await collect(
+      { includeArchived: true, agentIds: mixedIds },
+      [{ key: "title", direction: "asc" }],
+      1,
+    );
+    expect(byUpdated).toEqual(["live-keep", "stored-active-a", "arch-a"]);
+    expect(byCreated).toEqual(["arch-a", "stored-active-a", "live-keep"]);
+    expect(byTitle).toEqual(["arch-a", "stored-active-a", "live-keep"]);
+    expect(new Set(byUpdated)).toEqual(new Set(byTitle));
+  } finally {
+    database.close();
+    await rm(scanHome, { recursive: true, force: true });
+  }
+});

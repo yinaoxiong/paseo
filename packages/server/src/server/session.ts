@@ -203,7 +203,9 @@ import {
   type CreateAgentCaller,
 } from "./agent/create-agent/intent.js";
 import {
+  AgentWorkspaceRestoreRequiredError,
   archiveAgentCommand,
+  unarchiveAgentCommand,
   cancelAgentRunCommand,
   closeAgentCommand,
   detachAgentCommand,
@@ -363,6 +365,7 @@ import {
   type CreatePaseoWorktreeInput,
   type CreatePaseoWorktreeResult,
 } from "./paseo-worktree-service.js";
+import type { AgentAutoName } from "./agent-auto-name.js";
 import { WorkspaceAutoName } from "./workspace-auto-name.js";
 import {
   createPaseoWorktreeWorkflow as createWorktreeWorkflow,
@@ -702,6 +705,7 @@ export interface SessionOptions {
   workspaceGitService: WorkspaceGitService;
   workspaceRuntimeStore: WorkspaceRuntimeStore;
   workspaceAutoName: WorkspaceAutoName;
+  agentAutoName?: AgentAutoName;
   daemonConfigStore: DaemonConfigStore;
   pluginRuntime?: {
     wait: import("./plugins/lifecycle/index.js").PluginLifecycle["wait"];
@@ -906,6 +910,17 @@ function withInlineImageCount(
   return images?.length ? { ...context, imageCount: images.length } : context;
 }
 
+function canNameFirstMessage(record: StoredAgentRecord): boolean {
+  return (
+    !record.title &&
+    !record.lastUserMessageAt &&
+    !record.background &&
+    !record.archivedAt &&
+    !record.internal &&
+    !record.imported
+  );
+}
+
 function hasInitialCreationPrompt(
   request?: Pick<AgentCreateRequest, "initialPrompt" | "images" | "attachments">,
 ): boolean {
@@ -1047,6 +1062,7 @@ export class Session {
   private readonly workspaceGitService: WorkspaceGitService;
   private readonly workspaceRuntimeStore: WorkspaceRuntimeStore;
   private readonly workspaceAutoName: WorkspaceAutoName;
+  private readonly agentAutoName?: AgentAutoName;
   private readonly gitMutation: GitMutationService;
   private readonly workspaceProvisioning: WorkspaceProvisioningService;
   private readonly workspaceRecovery: WorkspaceRecoveryService;
@@ -1273,7 +1289,8 @@ export class Session {
         hasBinaryChannel: () => this.onBinaryMessage !== null,
         retainWorkspaceDemand: (key, cwd) => this.workspaceObservation.retainCwdDemand(key, cwd),
         isFileReadAllowed: (cwd, relPath) =>
-          !this.authorization.hasScope() || this.scopeResolver.allowsFileRead(cwd, relPath),
+          this.authorization.allowsPermission("workspace.read") &&
+          (!this.authorization.hasScope() || this.scopeResolver.allowsFileRead(cwd, relPath)),
       },
       downloadTokenStore,
       paseoHome,
@@ -1311,6 +1328,7 @@ export class Session {
       },
     });
     this.workspaceAutoName = workspaceAutoName;
+    this.agentAutoName = options.agentAutoName;
     this.workspaceProvisioning = createWorkspaceProvisioningService({
       getArchivingAt: (id) => this.workspaceArchiveOperations.getArchivingAt(id),
       paseoHome: this.paseoHome,
@@ -1492,7 +1510,14 @@ export class Session {
       },
     });
     this.scheduleSession = new ScheduleSession({
-      host: { emit: (msg) => this.emit(msg) },
+      host: {
+        emit: (msg) =>
+          this.emit(
+            msg.type === "schedule/inspect/response"
+              ? { ...msg, payload: { ...msg.payload, supportsProviderOptionsUpdate: true } }
+              : msg,
+          ),
+      },
       scheduleService,
       logger: this.sessionLogger,
       flushLiveHeartbeats: () => this.liveHeartbeats.flush({}),
@@ -1878,6 +1903,7 @@ export class Session {
   }
 
   clearAgentTimelineSubscription(source: object): void {
+    this.workspaceFilesSession.cancelDownloadsForSource(source);
     void this.delivery
       .detach(source)
       .catch((err) => this.sessionLogger.error({ err }, "Failed to release source subscriptions"));
@@ -3129,6 +3155,10 @@ export class Session {
     return this.delivery.request(source, msg, () => this.handleRequest(msg, source));
   }
 
+  private rpcErrorCodeFor(err: Error): string {
+    return err instanceof AgentWorkspaceRestoreRequiredError ? err.code : "handler_error";
+  }
+
   private async handleRequest(msg: SessionInboundMessage, source?: object): Promise<void> {
     this.inflightRequests++;
     if (this.inflightRequests > this.peakInflightRequests) {
@@ -3226,7 +3256,7 @@ export class Session {
                 requestId,
                 requestType: msg.type,
                 error: `Request failed: ${err.message}`,
-                code: "handler_error",
+                code: this.rpcErrorCodeFor(err),
               },
             });
           } catch (emitError) {
@@ -3251,6 +3281,7 @@ export class Session {
 
   public setPermissions(permissions: readonly DaemonPermission[]): void {
     this.authorization.replacePermissions(permissions);
+    this.workspaceFilesSession.revokeDisallowedDownloads();
     this.projectIcons.clear();
     this.connectedHostSession?.revoke();
     if (!this.authorization.allowsPermission("workspace.write")) {
@@ -3287,9 +3318,11 @@ export class Session {
   public async applyScope(scope: SessionScope | null | undefined): Promise<void> {
     // Mutate scope synchronously before the first await so in-flight checks observe it immediately.
     this.authorization.replaceScope(scope);
+    this.workspaceFilesSession.revokeDisallowedDownloads();
     this.projectIcons.clear();
     if (this.authorization.hasScope()) {
       await this.scopeResolver.refresh();
+      this.workspaceFilesSession.revokeDisallowedDownloads();
     }
     await this.delivery.releaseDisallowed({
       onRevoke: (owner) => this.emitRevokedSubscription(owner),
@@ -4534,6 +4567,12 @@ export class Session {
     switch (msg.type) {
       case "file_explorer_request":
         return this.workspaceFilesSession.handleFileExplorerRequest(msg, source);
+      case "fs.download.request":
+        return this.workspaceFilesSession.handleDownloadRequest(msg, source);
+      case "fs.download.ack.request":
+        return this.workspaceFilesSession.handleDownloadAckRequest(msg, source);
+      case "fs.download.cancel.request":
+        return this.workspaceFilesSession.handleDownloadCancelRequest(msg, source);
       case "fs.file.subscribe.request":
         return this.workspaceFilesSession.handleFileSubscribeRequest(msg, this.delivery);
       case "fs.file.unsubscribe.request":
@@ -4906,7 +4945,14 @@ export class Session {
         throw new Error(`Unknown agent '${agentId}'`);
       }
 
-      await unarchiveAgentState(this.agentStorage, this.agentManager, agentId);
+      const { changed } = await unarchiveAgentCommand(
+        {
+          agentStorage: this.agentStorage,
+          agentManager: this.agentManager,
+          workspaceRegistry: this.workspaceRegistry,
+        },
+        agentId,
+      );
       const record = await this.agentStorage.get(agentId);
       const liveAgent = this.agentManager.getAgent(agentId);
       if ((!record && !liveAgent) || liveAgent?.internal || record?.internal) {
@@ -4923,10 +4969,13 @@ export class Session {
         payload: {
           requestId,
           agentId,
+          changed,
+          archivedAt: null,
           error: null,
         },
       });
     } catch (error) {
+      if (error instanceof AgentWorkspaceRestoreRequiredError) throw error;
       const message = getErrorMessageOr(error, "Failed to unarchive agent");
       this.sessionLogger.error({ err: error, agentId, requestId }, "Failed to unarchive agent");
       this.emit({
@@ -6153,6 +6202,7 @@ export class Session {
                   id,
                   onReady,
                   preResolvedAgentPrompt,
+                  { workspaceOwnsNaming: true },
                 );
               }
             : undefined,
@@ -6259,11 +6309,75 @@ export class Session {
       );
   }
 
+  private reserveCreationTitle(
+    msg: CreateAgentRequestMessage,
+    agentId: string | undefined,
+    explicitTitle: string | null,
+  ) {
+    const nameFromCreation = explicitTitle === null && hasInitialCreationPrompt(msg);
+    const requestedId = agentId ?? (nameFromCreation && this.agentAutoName ? uuidv4() : undefined);
+    const release =
+      nameFromCreation && requestedId ? this.agentAutoName?.reserve(requestedId) : undefined;
+    return { nameFromCreation, requestedId, release };
+  }
+
+  private async schedulePostCreateAutoTitles(input: {
+    msg: CreateAgentRequestMessage;
+    resolvedIntent: Awaited<ReturnType<Session["resolveSessionCreateAgentIntent"]>>;
+    liveSnapshot: ManagedAgent;
+    firstAgentContext: ReturnType<typeof withInlineImageCount>;
+    nameFromCreation: boolean;
+    creation?: { workspaceOwnsNaming: true };
+    createdWorktree: CreatePaseoWorktreeWorkflowResult | null;
+    provisionalTitle: string | null;
+  }): Promise<void> {
+    const {
+      msg,
+      resolvedIntent,
+      liveSnapshot,
+      firstAgentContext,
+      nameFromCreation,
+      creation,
+      createdWorktree,
+      provisionalTitle,
+    } = input;
+    if (resolvedIntent.createdDirectoryWorkspace && hasInitialCreationPrompt(msg)) {
+      this.workspaceAutoName.scheduleForDirectory(
+        {
+          workspaceId: resolvedIntent.intent.workspaceId,
+          cwd: resolvedIntent.config.cwd,
+          firstAgentContext,
+        },
+        {
+          currentSelection: this.getFocusedOrFallbackAgentSelectionForCwd(
+            resolvedIntent.config.cwd,
+            this.getAgentSelectionFromSnapshot(liveSnapshot.config, liveSnapshot.runtimeInfo),
+          ),
+        },
+      );
+    }
+    if (nameFromCreation) {
+      await this.scheduleCreatedAgentTitle({
+        agent: liveSnapshot,
+        workspaceId: resolvedIntent.intent.workspaceId,
+        workspaceOwnsNaming: [
+          creation,
+          createdWorktree,
+          resolvedIntent.createdDirectoryWorkspace,
+        ].some(Boolean),
+        background: resolvedIntent.background,
+        provisionalTitle,
+        firstAgentContext,
+      });
+    }
+  }
+
   private async createSessionAgent(
     msg: CreateAgentRequestMessage,
     agentId?: string,
     onAgentReady?: (agent: AgentSnapshotPayload) => Promise<void>,
     preResolvedPrompt?: ResolvedAgentPrompt,
+    creation?: { workspaceOwnsNaming: true },
   ): Promise<CreatedAgent> {
     const {
       config,
@@ -6286,6 +6400,7 @@ export class Session {
 
     let createdWorktreeForCleanup: CreatePaseoWorktreeWorkflowResult | null = null;
     let createdAgentId: string | null = null;
+    let releaseTitle: ReturnType<AgentAutoName["reserve"]> | undefined;
     try {
       const requestedCwd = resolve(config.cwd);
       const needsRequestedDirectory = Boolean(worktree) || (!msg.workspaceId && !msg.callerAgentId);
@@ -6306,7 +6421,7 @@ export class Session {
           attachments,
           logger: this.sessionLogger,
         }));
-      const { provisionalTitle } = resolveCreateAgentTitles({
+      const { explicitTitle, provisionalTitle } = resolveCreateAgentTitles({
         configTitle: config.title,
         initialPrompt: trimmedPrompt,
       });
@@ -6334,6 +6449,12 @@ export class Session {
         throw new Error(`Working directory does not exist or is not a directory: ${resolvedCwd}`);
       }
 
+      const { nameFromCreation, requestedId, release } = this.reserveCreationTitle(
+        msg,
+        effectiveAgentId,
+        explicitTitle,
+      );
+      releaseTitle = release;
       const { snapshot, liveSnapshot, initialPromptStarted } = await createAgentCommand(
         {
           agentManager: this.agentManager,
@@ -6349,7 +6470,7 @@ export class Session {
             createdAgentId = agent.id;
             await onAgentReady?.(await this.buildAgentPayload(agent));
           },
-          agentId: effectiveAgentId,
+          agentId: requestedId,
           config: resolvedIntent.config,
           workspaceId: resolvedIntent.intent.workspaceId,
           background: resolvedIntent.background,
@@ -6376,21 +6497,16 @@ export class Session {
       await this.agentUpdates.forwardLiveAgent(
         this.agentManager.getAgent(snapshot.id) ?? liveSnapshot,
       );
-      if (resolvedIntent.createdDirectoryWorkspace && hasInitialCreationPrompt(msg)) {
-        this.workspaceAutoName.scheduleForDirectory(
-          {
-            workspaceId: resolvedIntent.intent.workspaceId,
-            cwd: resolvedIntent.config.cwd,
-            firstAgentContext,
-          },
-          {
-            currentSelection: this.getFocusedOrFallbackAgentSelectionForCwd(
-              resolvedIntent.config.cwd,
-              this.getAgentSelectionFromSnapshot(liveSnapshot.config, liveSnapshot.runtimeInfo),
-            ),
-          },
-        );
-      }
+      await this.schedulePostCreateAutoTitles({
+        msg,
+        resolvedIntent,
+        liveSnapshot,
+        firstAgentContext,
+        nameFromCreation,
+        creation,
+        createdWorktree,
+        provisionalTitle,
+      });
       this.createAgentLifecycleDispatch.registerAutoArchiveIfRequested({
         autoArchive,
         agentId: snapshot.id,
@@ -6407,7 +6523,42 @@ export class Session {
         createdAgentId,
       });
       throw error;
+    } finally {
+      await releaseTitle?.();
     }
+  }
+
+  private async scheduleCreatedAgentTitle(input: {
+    agent: ManagedAgent;
+    workspaceId: string;
+    workspaceOwnsNaming: boolean;
+    background: boolean;
+    provisionalTitle: string | null;
+    firstAgentContext: WorkspaceNamingContext;
+  }): Promise<void> {
+    const { agent, workspaceId, provisionalTitle, firstAgentContext } = input;
+    if (agent.internal || agent.background || input.background) return;
+    if (input.workspaceOwnsNaming) {
+      this.agentAutoName?.markWorkspaceOwned(agent.id);
+      this.workspaceAutoName.registerFirstAgent(workspaceId, {
+        id: agent.id,
+        expectedTitle: provisionalTitle,
+      });
+      return;
+    }
+    if (!this.agentAutoName) return;
+    const workspace = await this.workspaceRegistry.get(workspaceId).catch((err) => {
+      this.sessionLogger.warn({ err, workspaceId }, "Failed to read workspace for agent title");
+      return null;
+    });
+    if (!workspace || workspace.background || workspace.archivedAt) return;
+    this.agentAutoName.schedule({
+      agentId: agent.id,
+      expectedTitle: provisionalTitle,
+      cwd: agent.cwd,
+      firstAgentContext,
+      currentSelection: this.getAgentSelectionFromSnapshot(agent.config, agent.runtimeInfo),
+    });
   }
 
   private async resolveSessionCreateAgentIntent(input: {
@@ -8693,6 +8844,7 @@ export class Session {
           firstAgentContext,
         },
         {
+          preserveTitle: Boolean(request.title?.trim()),
           currentSelection: this.getFocusedOrFallbackAgentSelectionForCwd(
             workspace.cwd,
             request.agent?.config,
@@ -8763,6 +8915,7 @@ export class Session {
           firstAgentContext,
         },
         {
+          preserveTitle: Boolean(request.title?.trim()),
           currentSelection: this.getFocusedOrFallbackAgentSelectionForCwd(
             workspace.cwd,
             request.agent?.config,
@@ -9414,6 +9567,7 @@ export class Session {
         warmWorkspaceGitData: (workspace) => this.warmWorkspaceGitDataForWorkspace(workspace),
         autoNameWorkspaceBranchForFirstAgent: (autoNameInput) =>
           this.workspaceAutoName.scheduleForWorktree(autoNameInput, {
+            preserveTitle: Boolean(input.title?.trim()),
             currentSelection: this.getFocusedOrFallbackAgentSelectionForCwd(
               autoNameInput.workspace.cwd,
               autoNameInput.firstAgentSelection,
@@ -10894,26 +11048,92 @@ export class Session {
     }
   }
 
-  private async prepareAgentMessage(
+  private async prepareFirstMessageTitle<T>(
     agentId: string,
-    text: string,
+    msg:
+      | Extract<SessionInboundMessage, { type: "send_agent_message_request" }>
+      | (AgentProviderSwitchRequest & { text: string }),
+    dispatch: () => Promise<T>,
     caller?: DaemonCaller,
-  ): Promise<void> {
-    await ensureAgentLoaded(agentId, {
-      agentManager: this.agentManager,
-      agentStorage: this.agentStorage,
-      logger: this.sessionLogger,
-      ...(caller ? { caller } : {}),
-    });
-    await this.setProvisionalTitle(agentId, text);
+  ): Promise<T> {
+    if (msg.type === "send_agent_message_request" && msg.sourceAgentId) return dispatch();
+    const settle = this.agentAutoName?.reserve(agentId);
+    let accepted = false;
+    try {
+      if (msg.type !== "agent.provider.switch.request" || msg.activeTurnBehavior === "queue") {
+        await ensureAgentLoaded(agentId, {
+          agentManager: this.agentManager,
+          agentStorage: this.agentStorage,
+          logger: this.sessionLogger,
+          ...(caller ? { caller } : {}),
+        });
+      }
+      const commit = await this.captureFirstMessageTitle(agentId, msg);
+      const result = await dispatch();
+      accepted = true;
+      // sendDirect has now either queued the request or released its lifecycle lock.
+      if (settle) await settle(commit);
+      else await commit?.();
+      return result;
+    } finally {
+      if (!accepted) void settle?.();
+    }
   }
 
-  /** Name an untitled chat after its first message. */
-  private async setProvisionalTitle(agentId: string, text: string): Promise<void> {
-    const stored = await this.agentStorage.get(agentId);
-    if (stored && !stored.title && !stored.lastUserMessageAt) {
-      const { provisionalTitle } = resolveCreateAgentTitles({ initialPrompt: text });
-      if (provisionalTitle) await this.agentManager.setTitle(agentId, provisionalTitle);
+  private async writeFirstMessageTitle(stored: StoredAgentRecord, title: string): Promise<boolean> {
+    // Lightweight embedders may only implement setTitle. Check presence before reading a proxy method.
+    if (
+      Reflect.has(this.agentManager, "setTitleIfUnchanged") &&
+      typeof this.agentManager.setTitleIfUnchanged === "function"
+    ) {
+      return this.agentManager.setTitleIfUnchanged(stored.id, stored.title ?? null, title);
+    }
+    await this.agentManager.setTitle(stored.id, title);
+    return true;
+  }
+
+  private async captureFirstMessageTitle(
+    agentId: string,
+    msg:
+      | Extract<SessionInboundMessage, { type: "send_agent_message_request" }>
+      | (AgentProviderSwitchRequest & { text: string }),
+  ): Promise<(() => Promise<void>) | undefined> {
+    try {
+      const stored = await this.agentStorage.get(agentId);
+      if (!stored || !canNameFirstMessage(stored)) return;
+      const workspace = stored.workspaceId
+        ? await this.workspaceRegistry.get(stored.workspaceId)
+        : null;
+      if (workspace?.background || workspace?.archivedAt || this.agentAutoName?.hasStarted(agentId))
+        return;
+      const { provisionalTitle } = resolveCreateAgentTitles({ initialPrompt: msg.text });
+      const selection = msg.type === "agent.provider.switch.request" ? msg : stored.config;
+      return async () => {
+        try {
+          if (provisionalTitle && !(await this.writeFirstMessageTitle(stored, provisionalTitle)))
+            return;
+          this.agentAutoName?.schedule({
+            agentId,
+            expectedTitle: provisionalTitle ?? stored.title ?? null,
+            cwd: stored.cwd,
+            currentSelection: {
+              provider:
+                msg.type === "agent.provider.switch.request" ? msg.provider : stored.provider,
+              model: selection?.model ?? undefined,
+              thinkingOptionId: selection?.thinkingOptionId ?? undefined,
+            },
+            firstAgentContext: withInlineImageCount(
+              { prompt: msg.text, attachments: msg.attachments },
+              msg.images,
+            ),
+          });
+        } catch (err) {
+          this.sessionLogger.warn({ err, agentId }, "Failed to commit first message title");
+        }
+      };
+    } catch (err) {
+      this.sessionLogger.warn({ err, agentId }, "Failed to prepare first message title");
+      return;
     }
   }
 
@@ -11034,16 +11254,22 @@ export class Session {
     const fingerprint = fingerprintRequest(request);
     const identity = this.promptIdentity(this.accessSession?.promptAuthor());
     const enqueue = async (): Promise<void> => {
-      await this.enqueueAgentMessage({
+      await this.prepareFirstMessageTitle(
         agentId,
-        messageId,
-        fingerprint,
-        text: msg.text,
-        attachments,
-        identity,
-        activeTurnBehavior: "queue",
-        providerSwitch,
-      });
+        msg,
+        () =>
+          this.enqueueAgentMessage({
+            agentId,
+            messageId,
+            fingerprint,
+            text: msg.text,
+            attachments,
+            identity,
+            activeTurnBehavior: "queue",
+            providerSwitch,
+          }),
+        identity?.caller,
+      );
     };
     if (msg.activeTurnBehavior === "queue") {
       await this.messageReceipts.accept({ agentId, messageId, request, admit: enqueue });
@@ -11070,26 +11296,29 @@ export class Session {
         caller: identity?.caller,
       });
       try {
-        const sent = await this.agentMessages.sendDirect(
-          { recipientId: agentId, prompt, uploadedImages, identity, messageId, fingerprint },
-          (joined) =>
-            switchProviderAndSend({
-              agentManager: this.agentManager,
-              agentStorage: this.agentStorage,
-              logger: this.sessionLogger,
-              agentId,
-              providerSwitch,
-              prompt: joined.prompt,
-              uploadedImages: joined.uploadedImages,
-              authorsByMessageId: joined.authorsByMessageId,
-              caller: identity?.caller,
-              messageId,
-              idleOnly: true,
-              beforeDispatch: async () => {
-                await this.setProvisionalTitle(agentId, msg.text);
-                await beforeDispatch();
-              },
-            }),
+        const sent = await this.prepareFirstMessageTitle(
+          agentId,
+          msg,
+          () =>
+            this.agentMessages.sendDirect(
+              { recipientId: agentId, prompt, uploadedImages, identity, messageId, fingerprint },
+              (joined) =>
+                switchProviderAndSend({
+                  agentManager: this.agentManager,
+                  agentStorage: this.agentStorage,
+                  logger: this.sessionLogger,
+                  agentId,
+                  providerSwitch,
+                  prompt: joined.prompt,
+                  uploadedImages: joined.uploadedImages,
+                  authorsByMessageId: joined.authorsByMessageId,
+                  caller: identity?.caller,
+                  messageId,
+                  idleOnly: true,
+                  beforeDispatch,
+                }),
+            ),
+          identity?.caller,
         );
         if (sent.disposition === "queued") {
           queued = true;
@@ -11149,7 +11378,12 @@ export class Session {
           : await resolveLocalSenderTitle(sender.agentId, this.agentManager, this.agentStorage),
       };
     } else {
-      await this.prepareAgentMessage(agentId, text, identity?.caller);
+      await ensureAgentLoaded(agentId, {
+        agentManager: this.agentManager,
+        agentStorage: this.agentStorage,
+        logger: this.sessionLogger,
+        ...(identity?.caller ? { caller: identity.caller } : {}),
+      });
     }
     const author = toQueuedSenderFromIdentity(identity);
     const receipt = await this.agentMessages.enqueue({
@@ -11228,20 +11462,26 @@ export class Session {
       const identity = this.promptIdentity(author, msg.sourceAgentId);
       let messageReceipt: AgentMessageReceipt | undefined;
       const enqueue = async () => {
-        messageReceipt = await this.enqueueAgentMessage({
+        messageReceipt = await this.prepareFirstMessageTitle(
           agentId,
-          messageId,
-          fingerprint,
-          text: msg.text,
-          attachments,
-          identity,
-          ...(msg.sourceAgentId
-            ? { sender: { agentId: msg.sourceAgentId, serverId: msg.sourceAgentServerId } }
-            : {}),
-          activeTurnBehavior: msg.sourceAgentId ? this.agentSenderBehavior(requested) : "queue",
-          sessionMode: msg.sessionMode,
-          providerSwitch: msg.providerSwitch,
-        });
+          msg,
+          () =>
+            this.enqueueAgentMessage({
+              agentId,
+              messageId,
+              fingerprint,
+              text: msg.text,
+              attachments,
+              identity,
+              ...(msg.sourceAgentId
+                ? { sender: { agentId: msg.sourceAgentId, serverId: msg.sourceAgentServerId } }
+                : {}),
+              activeTurnBehavior: msg.sourceAgentId ? this.agentSenderBehavior(requested) : "queue",
+              sessionMode: msg.sessionMode,
+              providerSwitch: msg.providerSwitch,
+            }),
+          identity?.caller,
+        );
       };
       const send = async (beforeDispatch: () => Promise<void>): Promise<"queued" | void> => {
         await this.enforceAgentMessagePolicy({
@@ -11252,23 +11492,28 @@ export class Session {
           messageId,
           caller: identity?.caller,
         });
-        if (!msg.sourceAgentId) await this.prepareAgentMessage(agentId, msg.text, identity?.caller);
-        const result = await sendPromptToAgent({
-          agentMessages: this.agentMessages,
-          agentManager: this.agentManager,
-          agentStorage: this.agentStorage,
+        const result = await this.prepareFirstMessageTitle(
           agentId,
-          prompt,
-          ...(uploadedImages.length > 0 ? { uploadedImages } : {}),
-          identity,
-          messageId,
-          fingerprint,
-          activeTurnBehavior: requested === "steer" ? "steer" : "interrupt",
-          sessionMode: msg.sessionMode,
-          clearPendingPermissions: true,
-          beforeDispatch,
-          logger: this.sessionLogger,
-        });
+          msg,
+          () =>
+            sendPromptToAgent({
+              agentMessages: this.agentMessages,
+              agentManager: this.agentManager,
+              agentStorage: this.agentStorage,
+              agentId,
+              prompt,
+              ...(uploadedImages.length > 0 ? { uploadedImages } : {}),
+              identity,
+              messageId,
+              fingerprint,
+              activeTurnBehavior: requested === "steer" ? "steer" : "interrupt",
+              sessionMode: msg.sessionMode,
+              clearPendingPermissions: true,
+              beforeDispatch,
+              logger: this.sessionLogger,
+            }),
+          identity?.caller,
+        );
         if (result.disposition === "queued") {
           messageReceipt = result.receipt;
           void result.receipt.dispatched.catch((error) => {
@@ -11816,6 +12061,7 @@ export class Session {
    * Clean up session resources
    */
   public async cleanup(): Promise<void> {
+    this.workspaceFilesSession.cancelAllDownloads();
     this.sessionLogger.trace({}, "agent.session.lifecycle.cleanup");
     this.isCleanedUp = true;
     this.unsubscribeSetupObservation();

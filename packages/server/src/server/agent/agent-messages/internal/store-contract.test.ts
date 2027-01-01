@@ -836,6 +836,41 @@ describe("createSqliteAgentMessageQueueStore persistence & schema", () => {
     expect(fifth).toMatchObject({ status: "inserted", record: { id: "m5", seq: 5 } });
   });
 
+  test("opens queues written by v2 when the minimum reader is v1", async () => {
+    const home = await createTempHome();
+    const db = openDaemonDatabase({
+      path: join(home, "paseo.db"),
+      modules: [
+        {
+          ...agentMessageQueueSchema,
+          migrations: [
+            ...agentMessageQueueSchema.migrations,
+            { up: (sql) => sql.exec("CREATE TABLE unused_extension (id TEXT PRIMARY KEY)") },
+          ],
+        },
+      ],
+      logger: createTestLogger(),
+    });
+    try {
+      await createSqliteAgentMessageQueueStore(db).enqueue(makeInput({ id: "kept" }));
+    } finally {
+      db.close();
+    }
+    const reader = openQueueDatabase(home);
+    expect(
+      reader.read((sql) =>
+        sql.get(
+          "SELECT version,min_reader_version FROM schema_versions WHERE module = ?",
+          "agent_message_queues",
+        ),
+      ),
+    ).toEqual({ version: agentMessageQueueSchema.migrations.length + 1, min_reader_version: 1 });
+    const store = createSqliteAgentMessageQueueStore(reader);
+    expect(await store.listByRecipient("agent-1")).toMatchObject([{ id: "kept" }]);
+    await store.remove("agent-1", ["kept"]);
+    expect(await store.listByRecipient("agent-1")).toEqual([]);
+  });
+
   test("registers agent_message_queues schema alongside timelineSchema and leaves empty recipients untouched", async () => {
     const home = await createTempHome();
     const database = openDaemonDatabase({

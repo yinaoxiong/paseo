@@ -191,6 +191,7 @@ import type { PluginScopedSessionIdentity } from "./plugins/runtime.js";
 import type { PluginRpcCaller } from "./plugins/index.js";
 import type { PluginNotificationDelivery } from "./plugins/notifications.js";
 import { createPluginClientId, isPluginClientId } from "./plugins/plugin-session-identity.js";
+import type { AgentAutoName } from "./agent-auto-name.js";
 import type { WorkspaceAutoName } from "./workspace-auto-name.js";
 import { deriveProjectSlug } from "./workspace-git-metadata.js";
 import { createPushNotifications, type PushNotifications } from "./push/index.js";
@@ -389,6 +390,7 @@ interface WebSocketServerConfig {
   monotonicNow?: () => number;
   suspendGapDetector?: SuspendGapDetector;
   workspaceFileObserver: FileObserver;
+  agentAutoName?: AgentAutoName;
   projectConfigStore: ProjectConfigStore;
   /** Holds the creation and message receipts. Close it only after `closeReceiptStores`. */
   database: DaemonDatabase;
@@ -1007,6 +1009,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly checkoutDiffManager: CheckoutDiffManager;
   private readonly github: ForgeService;
   private readonly workspaceGitService: WorkspaceGitService;
+  private readonly agentAutoName?: AgentAutoName;
   private readonly workspaceAutoName: WorkspaceAutoName;
   private readonly downloadTokenStore: DownloadTokenStore;
   private readonly paseoHome: string;
@@ -1342,6 +1345,7 @@ export class VoiceAssistantWebSocketServer {
       workspaceRegistry: this.workspaceRegistry,
       workspaceGitService: this.workspaceGitService,
     });
+    this.agentAutoName = wsConfig.agentAutoName;
     this.workspaceAutoName = workspaceAutoName;
     this.downloadTokenStore = downloadTokenStore;
     this.paseoHome = paseoHome;
@@ -2569,6 +2573,7 @@ export class VoiceAssistantWebSocketServer {
       workspaceGitService: this.workspaceGitService,
       workspaceRuntimeStore: this.workspaceRuntimeStore,
       workspaceAutoName: this.workspaceAutoName,
+      agentAutoName: this.agentAutoName,
       daemonConfigStore: this.daemonConfigStore,
       pluginRuntime: this.pluginRuntime,
       orchestrationSkills: this.orchestrationSkills,
@@ -3656,6 +3661,7 @@ export class VoiceAssistantWebSocketServer {
         // COMPAT(relayProtectedSecurity): added in v0.13.0, remove gate after 2027-04-21.
         relayProtectedSecurity: true,
         usageSetting: true,
+        streamingFileDownloads: true,
         usageSources: true,
         // COMPAT(daemonToolsConfig): added in v0.18.2, remove gate after 2027-06-01.
         daemonToolsConfig: true,
@@ -3726,6 +3732,8 @@ export class VoiceAssistantWebSocketServer {
         // and legacy fallback after 2027-01-17 once the supported daemon floor
         // is >= v0.2.0.
         forgeSearch: true,
+        scheduleAgentSettings: true,
+        codexContextWindow: true,
         // COMPAT(daemonStatusRpc): added in v0.1.76, remove gate after 2026-11-18.
         ...(this.advertiseDaemonStatusRpc ? { daemonStatusRpc: true } : {}),
         // COMPAT(daemonConfigReload): added in v0.4.0, remove gate after 2027-02-14.

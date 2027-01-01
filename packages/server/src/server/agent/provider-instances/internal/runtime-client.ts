@@ -70,6 +70,7 @@ const MEMBER_PHASE: { [K in keyof AgentClient]-?: MemberPhase<K> } = {
   resolveDefaultModeId: "runtime",
   listCommands: "runtime",
   listControls: "runtime",
+  resolveCreateProviderOptions: "runtime",
   listImportableSessions: "runtime",
   importSession: "runtime",
   archiveNativeSession: "runtime",

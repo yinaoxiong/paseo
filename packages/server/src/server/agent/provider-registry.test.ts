@@ -46,6 +46,7 @@ const mockState = vi.hoisted(() => {
     isCommandAvailable: vi.fn(async (_command: string) => false),
     runtimeModels: new Map<string, AgentModelDefinition[]>(),
     cursorListFeaturesConfigs: [] as AgentSessionConfig[],
+    cursorCreateOptionsConfigs: [] as AgentSessionConfig[],
     codexNativeArchiveCalls: [] as Array<{ state: "archive" | "restore"; handle: unknown }>,
     reset() {
       this.constructorArgs.claude = [];
@@ -60,6 +61,7 @@ const mockState = vi.hoisted(() => {
       this.isCommandAvailable.mockImplementation(async (_command: string) => false);
       this.runtimeModels.clear();
       this.cursorListFeaturesConfigs = [];
+      this.cursorCreateOptionsConfigs = [];
       this.codexNativeArchiveCalls = [];
     },
   };
@@ -383,6 +385,15 @@ vi.mock("./providers/cursor-acp-agent.js", () => ({
 
     async isAvailable(): Promise<boolean> {
       return true;
+    }
+
+    async resolveCreateProviderOptions(config: AgentSessionConfig) {
+      mockState.cursorCreateOptionsConfigs.push(config);
+      return {
+        ...config.providerOptions,
+        context: "300k",
+        fast: config.providerOptions?.fast ?? "false",
+      };
     }
 
     async listControls(config: AgentSessionConfig): Promise<AgentDraftControls> {
@@ -2045,3 +2056,37 @@ test("docs/custom-providers.md ACP examples resolve to the expected launches and
     argv: ["gemini", "--acp"],
   });
 });
+
+test.each([undefined, false])(
+  "wrapped Cursor creation resolves catalog defaults and preserves explicit Fast %s",
+  async (fast) => {
+    const registry = buildProviderRegistry(logger, {
+      providerOverrides: {
+        cursor: {
+          extends: "acp",
+          label: "Cursor",
+          command: ["cursor-agent", "acp"],
+          options: { fast: "true", auto_accept: true },
+        },
+      },
+    });
+    const client = registry.cursor.createClient(logger);
+    const own = fast === undefined ? undefined : { fast };
+    await expect(
+      client.resolveCreateProviderOptions?.({
+        provider: "cursor",
+        cwd: "/tmp/cursor",
+        model: "catalog-model",
+        providerOptions: own,
+      }),
+    ).resolves.toEqual({ context: "300k", ...(fast === undefined ? {} : { fast }) });
+    expect(mockState.cursorCreateOptionsConfigs).toEqual([
+      {
+        provider: "acp",
+        cwd: "/tmp/cursor",
+        model: "catalog-model",
+        providerOptions: { fast: fast ?? "true", auto_accept: true },
+      },
+    ]);
+  },
+);

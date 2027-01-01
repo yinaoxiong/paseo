@@ -272,7 +272,11 @@ export function selectCompatWorkspaceMcpList(
  * Fallback filter/rank/slice for remote daemons predating `features.discoveryQuery`.
  */
 export function selectCompatAgentMcpList(
-  entries: readonly { agent: AgentSnapshotPayload; project: ProjectPlacementPayload | null }[],
+  entries: readonly {
+    agent: AgentSnapshotPayload;
+    project: ProjectPlacementPayload | null;
+    workspace?: { title?: string | null; displayName: string; branch?: string | null } | null;
+  }[],
   input: {
     query?: string;
     workspaceId?: string;
@@ -303,7 +307,8 @@ export function selectCompatAgentMcpList(
   }> = [];
 
   for (const entry of entries) {
-    const { agent, project } = entry;
+    const { agent, project, workspace } = entry;
+    if (agent.internal || agent.providerUnavailable) continue;
     if (!input.includeArchived && agent.archivedAt) continue;
     if (!input.includeBackground && agent.background) continue;
     if (workspaceIdFilter && agent.workspaceId !== workspaceIdFilter) continue;
@@ -316,7 +321,7 @@ export function selectCompatAgentMcpList(
       continue;
 
     if (queryText.length > 0) {
-      const matchClass = agentQueryMatchClass(queryText, agent, project);
+      const matchClass = agentQueryMatchClass(queryText, agent, project, workspace);
       if (!matchClass) continue;
       matched.push({
         agent,

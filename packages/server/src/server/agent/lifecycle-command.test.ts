@@ -1,10 +1,15 @@
-import { describe, expect, test } from "vitest";
+/* eslint-disable paseo/no-raw-temp-fs */
+import { describe, expect, test, vi } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { getParentAgentIdFromLabels, PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
 
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import type { StoredAgentRecord } from "./agent-storage.js";
 import {
   archiveAgentCommand,
+  unarchiveAgentCommand,
   cancelAgentRunCommand,
   detachAgentCommand,
   updateAgentCommand,
@@ -30,6 +35,7 @@ class FakeLifecycleAgentStorage implements LifecycleAgentStorage {
 class FakeLifecycleAgentManager implements LifecycleAgentManager {
   readonly liveAgents = new Map<string, LifecycleAgentSnapshot>();
   readonly cancelledAgentIds: string[] = [];
+  readonly clearedAttentionAgentIds: string[] = [];
   readonly archivedAgentIds: string[] = [];
   readonly closedAgentIds: string[] = [];
   readonly metadataUpdates: Array<{
@@ -65,6 +71,10 @@ class FakeLifecycleAgentManager implements LifecycleAgentManager {
   async stopPendingResume(): Promise<void> {}
 
   async archiveAgentForClient(agentId: string): Promise<{ archivedAt: string }> {
+    if (this.liveAgents.has(agentId)) {
+      if (this.inFlightAgentIds.has(agentId)) await this.cancelAgentRun(agentId);
+      this.clearedAttentionAgentIds.push(agentId);
+    }
     this.archivedAgentIds.push(agentId);
     const archivedAt = "2026-05-10T10:00:00.000Z";
     const existing = this.storage.records.get(agentId);
@@ -200,6 +210,8 @@ describe("agent lifecycle commands", () => {
     const storage = new FakeLifecycleAgentStorage();
     const manager = new FakeLifecycleAgentManager(storage);
     storage.records.set("agent-1", storedAgent("agent-1"));
+    manager.liveAgents.set("agent-1", managedAgent("agent-1", "running"));
+    manager.inFlightAgentIds.add("agent-1");
 
     const result = await archiveAgentCommand(
       { agentManager: manager, agentStorage: storage, logger },
@@ -208,7 +220,60 @@ describe("agent lifecycle commands", () => {
     expect(result).toEqual({
       agentId: "agent-1",
       archivedAt: "2026-05-10T10:00:00.000Z",
-      record: { ...storedAgent("agent-1"), archivedAt: "2026-05-10T10:00:00.000Z" },
+      record: {
+        ...storedAgent("agent-1"),
+        archivedAt: "2026-05-10T10:00:00.000Z",
+      },
+    });
+    expect(manager.cancelledAgentIds).toEqual(["agent-1"]);
+    expect(manager.clearedAttentionAgentIds).toEqual(["agent-1"]);
+    expect(manager.archivedAgentIds).toEqual(["agent-1"]);
+  });
+
+  test.each([true, false])(
+    "rejects a directory-restricted archive before side effects (%s live)",
+    async (live) => {
+      const storage = new FakeLifecycleAgentStorage();
+      const manager = new FakeLifecycleAgentManager(storage);
+      const original = storedAgent("agent-1");
+      storage.records.set("agent-1", original);
+      if (live) {
+        manager.liveAgents.set("agent-1", managedAgent("agent-1", "running"));
+        manager.inFlightAgentIds.add("agent-1");
+      }
+      await expect(
+        archiveAgentCommand(
+          {
+            agentManager: manager,
+            agentStorage: storage,
+            logger,
+            lockedCwd: "/different-repo",
+          },
+          "agent-1",
+        ),
+      ).rejects.toThrow("restricted to its local working directory");
+
+      expect(storage.records.get("agent-1")).toBe(original);
+      expect(manager.cancelledAgentIds).toEqual([]);
+      expect(manager.clearedAttentionAgentIds).toEqual([]);
+      expect(manager.archivedAgentIds).toEqual([]);
+    },
+  );
+
+  test("archives a live internal agent without touching storage", async () => {
+    const storage = new FakeLifecycleAgentStorage();
+    const manager = new FakeLifecycleAgentManager(storage);
+    manager.liveAgents.set("agent-1", { ...managedAgent("agent-1", "idle"), internal: true });
+
+    const result = await archiveAgentCommand(
+      { agentManager: manager, agentStorage: storage, logger },
+      "agent-1",
+    );
+
+    expect(result).toEqual({
+      agentId: "agent-1",
+      archivedAt: "2026-05-10T10:00:00.000Z",
+      record: null,
     });
     expect(manager.archivedAgentIds).toEqual(["agent-1"]);
   });
@@ -311,3 +376,105 @@ function storedAgent(id: string): StoredAgentRecord {
     archivedAt: null,
   };
 }
+
+describe("pure unarchive workspace and cwd prerequisites", () => {
+  test("missing agent is rejected before mutation", async () => {
+    const storage = new FakeLifecycleAgentStorage();
+    const unarchiveAgent = vi.fn();
+    await expect(
+      unarchiveAgentCommand(
+        { agentManager: { unarchiveAgent }, agentStorage: storage, workspaceRegistry: undefined },
+        "missing",
+      ),
+    ).rejects.toThrow("Agent not found: missing");
+    expect(unarchiveAgent).not.toHaveBeenCalled();
+  });
+
+  test("directory-restricted callers cannot unarchive outside their directory", async () => {
+    const storage = new FakeLifecycleAgentStorage();
+    storage.records.set("target", {
+      ...storedAgent("target"),
+      archivedAt: "2026-05-10T10:00:00.000Z",
+    });
+    const unarchiveAgent = vi.fn();
+    await expect(
+      unarchiveAgentCommand(
+        {
+          agentManager: { unarchiveAgent },
+          agentStorage: storage,
+          workspaceRegistry: undefined,
+          lockedCwd: "/different-workspace",
+        },
+        "target",
+      ),
+    ).rejects.toThrow("restricted to its local working directory");
+    expect(unarchiveAgent).not.toHaveBeenCalled();
+  });
+
+  test("missing workspace is an explicit separate-restore requirement", async () => {
+    const storage = new FakeLifecycleAgentStorage();
+    storage.records.set("target", {
+      ...storedAgent("target"),
+      workspaceId: "missing-workspace",
+      archivedAt: "2026-05-10T10:00:00.000Z",
+    });
+    const unarchiveAgent = vi.fn();
+    await expect(
+      unarchiveAgentCommand(
+        {
+          agentManager: { unarchiveAgent },
+          agentStorage: storage,
+          workspaceRegistry: { get: async () => null },
+        },
+        "target",
+      ),
+    ).rejects.toMatchObject({
+      code: "workspace_restore_required",
+      workspaceId: "missing-workspace",
+    });
+    expect(unarchiveAgent).not.toHaveBeenCalled();
+    expect(storage.upserts).toEqual([]);
+  });
+
+  test("missing working directory is not recreated", async () => {
+    const root = await mkdtemp(join(tmpdir(), "unarchive-cwd-"));
+    try {
+      const storage = new FakeLifecycleAgentStorage();
+      storage.records.set("target", {
+        ...storedAgent("target"),
+        cwd: join(root, "deleted-worktree"),
+        archivedAt: "2026-05-10T10:00:00.000Z",
+      });
+      const unarchiveAgent = vi.fn();
+      await expect(
+        unarchiveAgentCommand(
+          { agentManager: { unarchiveAgent }, agentStorage: storage, workspaceRegistry: undefined },
+          "target",
+        ),
+      ).rejects.toMatchObject({ code: "workspace_restore_required" });
+      expect(unarchiveAgent).not.toHaveBeenCalled();
+      expect(storage.upserts).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("an already active target does not require workspace restoration", async () => {
+    const storage = new FakeLifecycleAgentStorage();
+    storage.records.set("target", { ...storedAgent("target"), workspaceId: "absent-workspace" });
+    const unarchiveAgent = vi.fn(async () => ({
+      agentId: "target",
+      archivedAt: null,
+      changed: false,
+    }));
+    const get = vi.fn();
+    expect(
+      await unarchiveAgentCommand(
+        { agentManager: { unarchiveAgent }, agentStorage: storage, workspaceRegistry: { get } },
+        "target",
+      ),
+    ).toEqual({ agentId: "target", archivedAt: null, changed: false });
+    expect(unarchiveAgent).toHaveBeenCalledExactlyOnceWith("target", expect.any(Function));
+    expect(get).not.toHaveBeenCalled();
+  });
+});

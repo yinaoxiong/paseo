@@ -144,8 +144,11 @@ const RAW_STORED_AGENT_SCHEMA = z.object({
   attentionReason: z.enum(["finished", "error", "permission"]).nullable().optional(),
   attentionTimestamp: z.string().nullable().optional(),
   internal: z.boolean().optional(),
+  imported: z.boolean().optional(),
   background: z.boolean().optional(),
   archivedAt: z.string().nullable().optional(),
+  /** A metadata-only restore defers native provider access to the next interactive open. */
+  pendingNativeRestore: z.boolean().optional(),
   /** Queued message IDs cleared by an archive whose durable store removal is not yet confirmed. */
   archivedQueueIds: z.array(z.string().min(1)).optional(),
   owner: AgentOwnerSchema.optional(),
@@ -291,23 +294,24 @@ function mergeStoredAgentSnapshot(
     options?: {
       title?: string | null;
       internal?: boolean;
+      imported?: boolean;
       previousSessions?: StoredPersistenceHandle[];
     };
   },
 ): StoredAgentRecord {
   const record = toStoredAgentRecord(agent, resolveSnapshotFields(agent, existing, overrides));
   preserveSameProviderSessionTruth(record, existing);
-  if (existing && existing.archivedAt !== undefined) {
-    record.archivedAt = existing.archivedAt;
-  }
-  if (existing?.archivedQueueIds?.length) {
-    record.archivedQueueIds = [...existing.archivedQueueIds];
-  }
-  if (existing?.background) {
-    record.background = true;
-  }
-  if (!record.lastSettledTurnId && existing?.lastSettledTurnId) {
-    record.lastSettledTurnId = existing.lastSettledTurnId;
+  // Import provenance survives reloads and switches. A persistence handle alone says nothing about origin.
+  if (overrides.options?.imported) record.imported = true;
+  if (existing) {
+    if (existing.archivedAt !== undefined) record.archivedAt = existing.archivedAt;
+    if (existing.imported) record.imported = true;
+    record.pendingNativeRestore = existing.pendingNativeRestore;
+    if (existing.archivedQueueIds?.length) record.archivedQueueIds = [...existing.archivedQueueIds];
+    if (existing.background) record.background = true;
+    if (!record.lastSettledTurnId && existing.lastSettledTurnId) {
+      record.lastSettledTurnId = existing.lastSettledTurnId;
+    }
   }
   const previousSessions = overrides.hasPreviousSessionsOverride
     ? overrides.options?.previousSessions
@@ -618,6 +622,7 @@ export class AgentStorage {
     options?: {
       title?: string | null;
       internal?: boolean;
+      imported?: boolean;
       previousSessions?: StoredPersistenceHandle[];
     },
   ): Promise<void> {
@@ -673,6 +678,33 @@ export class AgentStorage {
     await this.queueRecordMutation(agentId, (existing) =>
       existing?.resumeOnStartup ? { ...existing, resumeOnStartup: false } : null,
     );
+  }
+
+  async setTitleIfUnchanged(
+    agentId: string,
+    expectedTitle: string | null,
+    title: string,
+  ): Promise<StoredAgentRecord | null> {
+    await this.load();
+    let updated: StoredAgentRecord | null = null;
+    // Check inside the same queue as manual edits, after the preceding write commits.
+    await this.queueRecordMutation(agentId, (record) => {
+      if (
+        !record ||
+        record.archivedAt ||
+        record.internal ||
+        record.background ||
+        record.imported ||
+        (record.title ?? null) !== expectedTitle
+      )
+        return null;
+      const previous = Date.parse(record.updatedAt);
+      const now = Date.now();
+      const updatedAt = new Date(previous >= now ? previous + 1 : now).toISOString();
+      updated = { ...record, title, updatedAt };
+      return updated;
+    });
+    return updated;
   }
 
   async setTitle(agentId: string, title: string): Promise<void> {

@@ -22,7 +22,34 @@ export const subscriptionNotificationEvents = {
 } as const;
 
 const NOTIFICATION_MESSAGE_LIMIT = 4000;
+const NOTIFICATION_MESSAGE_HEAD_LIMIT = 2000;
+const NOTIFICATION_MESSAGE_TAIL_LIMIT =
+  NOTIFICATION_MESSAGE_LIMIT - NOTIFICATION_MESSAGE_HEAD_LIMIT;
 const NOTIFICATION_ERROR_LIMIT = 2000;
+
+function sliceHeadSafe(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  if (end > 0) {
+    const lastCode = text.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return text.slice(0, end);
+}
+
+function sliceTailSafe(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let start = text.length - maxChars;
+  if (start < text.length) {
+    const firstCode = text.charCodeAt(start);
+    if (firstCode >= 0xdc00 && firstCode <= 0xdfff) {
+      start += 1;
+    }
+  }
+  return text.slice(start);
+}
 
 interface SubscriptionNotificationBodyInput {
   targetAgentId: string;
@@ -112,8 +139,10 @@ export function formatSubscriptionNotificationBody(
   let lastAssistantMessage = params.lastAssistantMessage?.trim();
   if (lastAssistantMessage) {
     if (lastAssistantMessage.length > NOTIFICATION_MESSAGE_LIMIT) {
-      const omitted = lastAssistantMessage.length - NOTIFICATION_MESSAGE_LIMIT;
-      lastAssistantMessage = `${lastAssistantMessage.slice(0, NOTIFICATION_MESSAGE_LIMIT)}\n[truncated ${omitted} chars; use get_agent_activity for the full response]`;
+      const head = sliceHeadSafe(lastAssistantMessage, NOTIFICATION_MESSAGE_HEAD_LIMIT);
+      const tail = sliceTailSafe(lastAssistantMessage, NOTIFICATION_MESSAGE_TAIL_LIMIT);
+      const omitted = lastAssistantMessage.length - head.length - tail.length;
+      lastAssistantMessage = `${head}\n[truncated ${omitted} chars; use get_agent_activity with finalMessageOnly=true for the full response]\n${tail}`;
     }
     sections.push(`<agent-response>\n${lastAssistantMessage}\n</agent-response>`);
   }

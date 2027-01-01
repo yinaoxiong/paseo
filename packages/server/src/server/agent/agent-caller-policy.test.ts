@@ -1,3 +1,4 @@
+import { CODEX_MCP_PERSIST_ACTIONS } from "./providers/codex-mcp-actions.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -177,13 +178,23 @@ async function createHarness(
     openCodeDefaults?: ProviderOptions;
     openCodeModes?: AgentMode[];
     customAcpModes?: AgentMode[];
+    includeCustomCodex?: boolean;
   } = {},
 ) {
   const logger = createTestLogger();
   const workdir = await mkdtemp(join(tmpdir(), "agent-caller-policy-test-"));
   const agentStorage = new AgentStorage(join(workdir, "agents"), logger);
   const realOpenCode = new OpenCodeAgentClient(logger);
+  const codexModes: AgentMode[] = [
+    { id: "auto", label: "Auto" },
+    { id: "auto-review", label: "Auto-review" },
+    { id: "full-access", label: "Full Access" },
+  ];
+  const customCodex = options.includeCustomCodex
+    ? { "team-codex": new StubClient("team-codex", codexModes) }
+    : {};
   const clients = {
+    ...customCodex,
     // Built-in runtime modes omit static metadata to exercise ProviderSnapshotManager enrichment.
     claude: new StubClient("claude", [
       { id: "plan", label: "Plan" },
@@ -192,11 +203,7 @@ async function createHarness(
       { id: "auto", label: "Auto" },
       { id: "bypassPermissions", label: "Bypass" },
     ]),
-    codex: new StubClient("codex", [
-      { id: "auto", label: "Auto" },
-      { id: "auto-review", label: "Auto-review" },
-      { id: "full-access", label: "Full Access" },
-    ]),
+    codex: new StubClient("codex", codexModes),
     opencode: new StubClient(
       "opencode",
       options.openCodeModes ?? [
@@ -219,17 +226,33 @@ async function createHarness(
     ),
     pi: new StubClient("pi", []),
   };
-  const agentManager = new AgentManager({ clients, registry: agentStorage, logger });
   const realSnapshots = new ProviderSnapshotManager({
     logger,
+    providerOverrides: options.includeCustomCodex
+      ? { "team-codex": { extends: "codex", label: "Team Codex" } }
+      : undefined,
     extraClients: {
+      ...customCodex,
       claude: clients.claude,
       codex: clients.codex,
       opencode: clients.opencode,
       pi: clients.pi,
     },
   });
+  const agentManager = new AgentManager({
+    clients,
+    registry: agentStorage,
+    logger,
+    providerDefinitions: options.includeCustomCodex
+      ? realSnapshots.getAgentManagerProviderState().providerDefinitions
+      : undefined,
+  });
   const providerStub = createProviderSnapshotManagerStub();
+  if (options.includeCustomCodex) {
+    providerStub.getAgentManagerProviderState.mockImplementation(() =>
+      realSnapshots.getAgentManagerProviderState(),
+    );
+  }
   const customModes: Record<string, AgentMode[]> = {
     "custom-acp": options.customAcpModes ?? [
       { id: "review", label: "Review" },
@@ -444,6 +467,59 @@ describe("agent MCP caller authorization policy", () => {
     ).resolves.toMatchObject({ structuredContent: expect.objectContaining({ type: "codex" }) });
     expect(remote.createAgent).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["codex", "team-codex"] as const)(
+    "keeps %s grants beyond the current request under user control",
+    async (provider) => {
+      const h = await createHarness({ includeCustomCodex: true });
+      const parent = await h.spawn("claude", { modeId: "default" });
+      const child = await h.spawn(provider, { parentId: parent.id });
+      const session = h.clients[provider]!.sessions[0]!;
+      const delegated = h.catalogFor(parent.id);
+      const user = h.catalogFor(undefined);
+
+      expect(CODEX_MCP_PERSIST_ACTIONS.map(({ id }) => id)).toEqual(
+        expect.arrayContaining(["mcp_persist_session", "mcp_persist_always"]),
+      );
+      for (const { id: selectedActionId } of CODEX_MCP_PERSIST_ACTIONS) {
+        session.requestPermission(selectedActionId);
+        await h.agentManager.flush();
+        const args = {
+          agentId: child.id,
+          requestId: selectedActionId,
+          response: { behavior: "allow", selectedActionId },
+        };
+        await expect(delegated.executeTool("respond_to_permission", args)).rejects.toThrow(
+          "Only the user may grant Codex approval beyond this request",
+        );
+        expect(session.pending.has(selectedActionId)).toBe(true);
+        expect(session.responded).not.toContainEqual({
+          requestId: selectedActionId,
+          response: args.response,
+        });
+        await user.executeTool("respond_to_permission", args);
+        expect(session.responded.at(-1)).toEqual({
+          requestId: selectedActionId,
+          response: args.response,
+        });
+      }
+
+      for (const [requestId, catalog] of [
+        ["delegated-once", delegated],
+        ["user-once", user],
+      ] as const) {
+        session.requestPermission(requestId);
+        await h.agentManager.flush();
+        const response = { behavior: "allow", selectedActionId: "allow_once" };
+        await catalog.executeTool("respond_to_permission", {
+          agentId: child.id,
+          requestId,
+          response,
+        });
+        expect(session.responded.at(-1)).toEqual({ requestId, response });
+      }
+    },
+  );
 
   it("leaves mode changes a constrained caller makes on other agents to its harness", async () => {
     const h = await createHarness();

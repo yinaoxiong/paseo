@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { isRealpathInsideRoot } from "../../../utils/path.js";
+import { SERVER_PACKAGE_NAME } from "../../daemon-version.js";
 import { PASEO_CLI_PACKAGE, type NpmGlobalPaseoInstall } from "./npm-global-cli.js";
 
 const PackageJsonSchema = z.object({ name: z.string().optional() }).passthrough();
@@ -74,7 +75,7 @@ function globalNodeModulesPath(globalRootPath: string): string {
 }
 
 function resolveCurrentServerPackageRoot(): string | null {
-  return resolvePackageRootFrom(fileURLToPath(import.meta.url), "@getpaseo/server");
+  return resolvePackageRootFrom(fileURLToPath(import.meta.url), SERVER_PACKAGE_NAME);
 }
 
 function resolvePackageRootFrom(startPath: string, packageName: string): string | null {

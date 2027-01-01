@@ -10,6 +10,9 @@ import {
 } from "@getpaseo/protocol/binary-frames/index";
 import type {
   FileDownloadTokenRequest,
+  FileDownloadRequest,
+  FileDownloadAckRequest,
+  FileDownloadCancelRequest,
   FileEntryCreateRequest,
   FileEntryDeleteRequest,
   FileEntryDuplicateRequest,
@@ -24,6 +27,7 @@ import type {
 } from "../../messages.js";
 import { FileUploadStore } from "../../file-upload/index.js";
 import type { DownloadTokenStore } from "../../file-download/token-store.js";
+import { DownloadFlow } from "../../file-download/flow.js";
 import {
   createExplorerEntry,
   deleteExplorerEntry,
@@ -78,6 +82,10 @@ export class WorkspaceFilesSession {
   private readonly fileUploads: FileUploadStore;
   private readonly fileObserver: FileObserver;
   private readonly daemonState: DaemonStateGuard;
+  private readonly downloads = new Map<
+    object | undefined,
+    { flow: DownloadFlow; cwd: string; path: string }
+  >();
 
   constructor(options: WorkspaceFilesSessionOptions) {
     this.host = options.host;
@@ -94,6 +102,153 @@ export class WorkspaceFilesSession {
 
   private assertOutsideDaemonState(cwd: string, relativePath: string): void {
     if (this.reachesDaemonState(cwd, relativePath)) throw new Error(DAEMON_STATE_ACCESS_MESSAGE);
+  }
+
+  private isDownloadAllowed(cwd: string, relativePath: string): boolean {
+    return this.host.isFileReadAllowed ? this.host.isFileReadAllowed(cwd, relativePath) : true;
+  }
+
+  private assertDownloadAllowed(cwd: string, relativePath: string): void {
+    if (!this.isDownloadAllowed(cwd, relativePath)) {
+      throw new Error("File download is no longer authorized");
+    }
+  }
+
+  revokeDisallowedDownloads(): void {
+    for (const active of this.downloads.values()) {
+      if (!this.isDownloadAllowed(active.cwd, active.path)) {
+        active.flow.cancel(new Error("File download is no longer authorized"));
+      }
+    }
+  }
+
+  async handleDownloadRequest(request: FileDownloadRequest, source?: object): Promise<void> {
+    let flow: DownloadFlow | null = null;
+    try {
+      if (!this.host.hasBinaryChannel()) throw new Error("Binary downloads are unavailable");
+      this.assertOutsideDaemonState(request.cwd, request.path);
+      this.assertDownloadAllowed(request.cwd, request.path);
+      if (this.downloads.has(source))
+        throw new Error("A download is already active on this connection");
+      flow = new DownloadFlow(request.requestId);
+      const activeEntry = { flow, cwd: request.cwd, path: request.path };
+      this.downloads.set(source, activeEntry);
+      const transfer = flow;
+      await streamExplorerFile(
+        { root: request.cwd, relativePath: request.path },
+        async (file) => {
+          activeEntry.path = file.path;
+          this.assertDownloadAllowed(request.cwd, file.path);
+          transfer.assertActive();
+          if (request.expectedRevision && request.expectedRevision !== file.revision)
+            throw new Error("File changed during download");
+          const ready = transfer.waitForWrite(0);
+          await this.host.emitBinary(
+            encodeFileTransferFrame({
+              opcode: FileTransferOpcode.FileBegin,
+              requestId: request.requestId,
+              metadata: {
+                mime: file.mimeType,
+                size: file.size,
+                encoding: "binary",
+                modifiedAt: file.modifiedAt,
+                revision: file.revision,
+                fileName: path.basename(file.path),
+              },
+            }),
+            source,
+          );
+          await ready;
+          let written = 0;
+          for await (const chunk of file.chunks) {
+            this.assertDownloadAllowed(request.cwd, file.path);
+            transfer.assertActive();
+            written += chunk.byteLength;
+            const acknowledged = transfer.waitForWrite(written);
+            await this.host.emitBinary(
+              encodeFileTransferFrame({
+                opcode: FileTransferOpcode.FileChunk,
+                requestId: request.requestId,
+                payload: chunk,
+              }),
+              source,
+            );
+            await acknowledged;
+          }
+          this.assertDownloadAllowed(request.cwd, file.path);
+          transfer.assertActive();
+          await this.host.emitBinary(
+            encodeFileTransferFrame({
+              opcode: FileTransferOpcode.FileEnd,
+              requestId: request.requestId,
+            }),
+            source,
+          );
+        },
+        { detectEncoding: false },
+      );
+      this.host.emit(
+        { type: "fs.download.response", payload: { requestId: request.requestId, error: null } },
+        source,
+      );
+    } catch (error) {
+      this.host.emit(
+        {
+          type: "fs.download.response",
+          payload: { requestId: request.requestId, error: getErrorMessage(error) },
+        },
+        source,
+      );
+    } finally {
+      if (flow) {
+        flow.cancel(new Error("Download ended"));
+        if (this.downloads.get(source)?.flow === flow) this.downloads.delete(source);
+      }
+    }
+  }
+
+  async handleDownloadAckRequest(request: FileDownloadAckRequest, source?: object): Promise<void> {
+    let error: string | null = null;
+    try {
+      const active = this.downloads.get(source);
+      if (!active || active.flow.requestId !== request.transferId)
+        throw new Error("Download is not owned by this connection");
+      active.flow.acknowledge(request.bytesWritten);
+    } catch (failure) {
+      error = getErrorMessage(failure);
+    }
+    this.host.emit(
+      { type: "fs.download.ack.response", payload: { requestId: request.requestId, error } },
+      source,
+    );
+  }
+
+  async handleDownloadCancelRequest(
+    request: FileDownloadCancelRequest,
+    source?: object,
+  ): Promise<void> {
+    const active = this.downloads.get(source);
+    const ownsTransfer = active?.flow.requestId === request.transferId;
+    if (ownsTransfer) active.flow.cancel(new Error("Download cancelled"));
+    this.host.emit(
+      {
+        type: "fs.download.cancel.response",
+        payload: {
+          requestId: request.requestId,
+          error: ownsTransfer ? null : "Download is not owned by this connection",
+        },
+      },
+      source,
+    );
+  }
+
+  cancelDownloadsForSource(source?: object): void {
+    this.downloads.get(source)?.flow.cancel(new Error("Download connection closed"));
+  }
+
+  cancelAllDownloads(): void {
+    for (const active of this.downloads.values())
+      active.flow.cancel(new Error("Download connection closed"));
   }
 
   async handleFileSubscribeRequest(
@@ -558,8 +713,9 @@ export class WorkspaceFilesSession {
         mimeType: info.mimeType,
         size: info.size,
         ...(this.host.isFileReadAllowed
-          ? { isAllowed: () => this.host.isFileReadAllowed!(info.absolutePath) }
+          ? { isAllowed: () => this.host.isFileReadAllowed!(cwd, info.path) }
           : {}),
+        revision: info.revision,
       });
 
       this.host.emit({
@@ -571,6 +727,7 @@ export class WorkspaceFilesSession {
           fileName: entry.fileName,
           mimeType: entry.mimeType,
           size: entry.size,
+          revision: entry.revision,
           error: null,
           requestId,
         },

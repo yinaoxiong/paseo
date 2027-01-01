@@ -11,6 +11,7 @@ import {
   type SubscriptionMessages,
   type SubscriptionObservationSession,
 } from "./index.js";
+import { formatSubscriptionNotificationBody } from "./internal/notification.js";
 import type { SubscriptionObservationEvent } from "./internal/observation-buffer.js";
 import type { ReportTracker } from "./internal/report-tracker.js";
 import type { AgentSubscription } from "./store.js";
@@ -1081,5 +1082,53 @@ describe("AgentSubscriptions durable lifecycle", () => {
     await vi.waitFor(() => expect(h1.delivered).toHaveLength(1));
     expect(h1.delivered[0]?.text).toContain("B finished local C");
     await vi.waitFor(() => expect(subs1.awaitedCount("a")).toBe(0));
+  });
+
+  test("formatSubscriptionNotificationBody keeps head 2000 + tail 2000 on long messages without splitting surrogate pairs", () => {
+    const exact = "a".repeat(4000);
+    const exactBody = formatSubscriptionNotificationBody({
+      targetAgentId: "ag-1",
+      title: "Reviewer",
+      reason: "finished",
+      lastAssistantMessage: exact,
+    });
+    expect(exactBody).toContain(`<agent-response>\n${exact}\n</agent-response>`);
+    expect(exactBody).not.toContain("[truncated ");
+
+    const headPart = `HEAD_MARKER_${"h".repeat(1988)}`;
+    const middlePart = "m".repeat(1200);
+    const tailPart = `${"t".repeat(1984)}_VERDICT: PASSED`;
+    const longMsg = `${headPart}${middlePart}${tailPart}`;
+    expect(longMsg.length).toBe(5200);
+    const longBody = formatSubscriptionNotificationBody({
+      targetAgentId: "ag-1",
+      title: "Reviewer",
+      reason: "finished",
+      lastAssistantMessage: longMsg,
+    });
+    expect(longBody).toContain(
+      `<agent-response>\n${headPart}\n[truncated 1200 chars; use get_agent_activity with finalMessageOnly=true for the full response]\n${tailPart}\n</agent-response>`,
+    );
+
+    const emoji = "\uD83D\uDE80";
+    const surrogateMsg = `${"a".repeat(1999)}${emoji}${"b".repeat(500)}${emoji}${"c".repeat(1999)}`;
+    const surrogateBody = formatSubscriptionNotificationBody({
+      targetAgentId: "ag-1",
+      title: "Reviewer",
+      reason: "finished",
+      lastAssistantMessage: surrogateMsg,
+    });
+    const match = surrogateBody.match(
+      /<agent-response>\n([\s\S]*?)\n\[truncated (\d+) chars; use get_agent_activity with finalMessageOnly=true for the full response\]\n([\s\S]*?)\n<\/agent-response>/,
+    );
+    expect(match).not.toBeNull();
+    const [, slicedHead, omittedStr, slicedTail] = match!;
+    expect(slicedHead.length).toBe(1999);
+    expect(slicedTail.length).toBe(1999);
+    expect(Number(omittedStr)).toBe(surrogateMsg.length - slicedHead.length - slicedTail.length);
+    const hasLoneSurrogate = (value: string) =>
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(value);
+    expect(hasLoneSurrogate(slicedHead)).toBe(false);
+    expect(hasLoneSurrogate(slicedTail)).toBe(false);
   });
 });

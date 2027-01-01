@@ -43,7 +43,13 @@ Lists available models and thinking options for a provider.
 :::entry[`list_profiles` — List saved agent profiles {#list_profiles}]
 **Scope**: `both` · **Group**: `orchestration` · **Permission**: `daemon.read`
 
-Returns the host's saved agent profiles (`profiles`) with notes and launch settings. When host usage reporting is enabled, includes a top-level `usage` map keyed by Report ID and attaches matching `usageReportIds` to each profile. Takes no parameters.
+Returns the selected host's saved agent profiles (`profiles`) with notes and launch settings. A remote lookup requires `daemon.read` on the destination. If the route or configuration request fails, the tool returns an error and never substitutes local profiles.
+
+| Parameter  | Type     | Required | Description                                                |
+| ---------- | -------- | -------- | ---------------------------------------------------------- |
+| `serverId` | `string` | No       | Destination host ID from `list_hosts`. Omit for this host. |
+
+Matching profiles reference the top-level `usage` map through `usageReportIds`. Remote reports match the provider or its base provider. The tool still returns profiles if usage is disabled, unsupported, denied or unavailable within 1.5 seconds. An absent `stale` flag means freshness is unknown.
 
 `create_agent` has no `profile` parameter. Copy values from the selected profile into `create_agent` (call `list_models` first if the profile omits `model`):
 

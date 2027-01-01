@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -89,7 +89,7 @@ describe("Codex custom provider archive", () => {
     for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
   });
 
-  test("archiving hides the session from Import session and unarchiving lists it again", async () => {
+  test("Import session discovers a native archive and restores the original Paseo record", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "codex-custom-archive-"));
     cleanups.push(() => rmSync(root, { recursive: true, force: true }));
     const codexHome = path.join(root, "codex-home");
@@ -126,10 +126,36 @@ describe("Codex custom provider archive", () => {
         .sessions;
     expect(await importable()).toHaveLength(1);
 
-    await client.archiveAgent(agent.id);
-    expect(await importable()).toEqual([]);
+    const handle = manager.getAgent(agent.id)!.persistence!;
+    const recent = () => client.fetchRecentProviderSessions({ cwd, providers: ["my-codex"] });
+    expect((await recent()).entries).toEqual([]);
 
-    await client.refreshAgent(agent.id);
-    expect(await importable()).toHaveLength(1);
+    await client.archiveAgent(agent.id);
+    const archiveDirectory = path.join(codexHome, "archived_sessions");
+    const archivedFiles = readdirSync(archiveDirectory);
+    expect(archivedFiles).toHaveLength(1);
+    expect((await importable()).map((entry) => entry.providerHandleId)).toEqual([handle.sessionId]);
+    const discovery = await recent();
+    expect(discovery.providerErrors ?? []).toEqual([]);
+    expect(discovery.entries.map((entry) => entry.providerHandleId)).toEqual([handle.sessionId]);
+    expect(readdirSync(archiveDirectory)).toEqual(archivedFiles);
+
+    const restored = await client.importAgent({
+      providerId: "my-codex",
+      providerHandleId: handle.sessionId,
+      cwd,
+    });
+    expect(restored.id).toBe(agent.id);
+    expect(manager.getAgent(restored.id)!.persistence?.sessionId).toBe(handle.sessionId);
+    expect(await manager.getTimeline(restored.id)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ type: "user_message", text: "hello from the custom provider" }),
+        expect.objectContaining({ type: "assistant_message", text: "done" }),
+      ]),
+    );
+    expect(readdirSync(archiveDirectory)).toEqual([]);
+    expect((await recent()).entries).toEqual([]);
+    await manager.runAgent(restored.id, "hello after archive import");
+    expect(manager.getAgent(restored.id)!.persistence?.sessionId).toBe(handle.sessionId);
   }, 120_000);
 });

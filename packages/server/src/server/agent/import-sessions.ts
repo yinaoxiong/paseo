@@ -285,10 +285,19 @@ async function importProviderSessionNow(
     // ensureAgentLoaded keeps that history without reading the provider, so
     // reconcileProviderHistory appends any turns added externally on disk.
     const historyPresent = await input.agentManager.hasStoredHistory(archivedRecord.id);
-    await unarchiveAgentState(input.agentStorage, input.agentManager, archivedRecord.id, {
-      workspaceId,
-      labels: Object.keys(labelPatch).length > 0 ? labelPatch : undefined,
-    });
+    const restored = await unarchiveAgentState(
+      input.agentStorage,
+      input.agentManager,
+      archivedRecord.id,
+      {
+        imported: true,
+        workspaceId,
+        labels: Object.keys(labelPatch).length > 0 ? labelPatch : undefined,
+      },
+    );
+    // Another operation may have restored the record while we checked history.
+    // Only the operation that actually restored it may report success or roll it back.
+    if (!restored) throw new Error(`Provider session is no longer archived: ${providerHandleId}`);
     try {
       const snapshot = await ensureAgentLoaded(archivedRecord.id, {
         agentManager: input.agentManager,
@@ -379,6 +388,7 @@ async function rollbackArchivedImport(
   }
 
   try {
+    // Restore the original record verbatim, including absence of the import marker on legacy data.
     await input.agentStorage.upsert(archivedRecord);
   } catch (error) {
     input.logger.error(

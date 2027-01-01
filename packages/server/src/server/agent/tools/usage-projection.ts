@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  type UsageReportEntry,
   ProviderUsageWindowSchema,
   ProviderUsageBalanceSchema,
   ProviderUsageDetailSchema,
@@ -39,7 +40,13 @@ export function projectCompactUsageReport(
   report: TargetUsageReport,
 ): z.infer<typeof CompactUsageReportSchema> {
   if (report.status === "pending") return compact(report);
-  const { entry, stale } = report;
+  return projectCompactUsageEntry(report.entry, report.stale);
+}
+
+export function projectCompactUsageEntry(
+  entry: UsageReportEntry,
+  stale?: boolean,
+): z.infer<typeof CompactUsageReportSchema> {
   const outcome = entry.report;
   const available = outcome.status === "available" ? outcome : entry.lastSuccessful?.report;
   const error = outcome.status === "error" ? outcome.error : undefined;

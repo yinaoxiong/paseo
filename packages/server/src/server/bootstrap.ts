@@ -83,6 +83,33 @@ function resolveBoundListenTarget(
   };
 }
 
+async function writeDownloadBlock(res: express.Response, block: Buffer): Promise<void> {
+  if (res.destroyed) throw new Error("Download connection closed");
+  if (res.write(block)) return;
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      res.off("drain", drain);
+      res.off("close", closed);
+      res.off("error", failed);
+    };
+    const drain = () => {
+      cleanup();
+      resolve();
+    };
+    const closed = () => {
+      cleanup();
+      reject(new Error("Download connection closed"));
+    };
+    const failed = (error: Error) => {
+      cleanup();
+      reject(error);
+    };
+    res.once("drain", drain);
+    res.once("close", closed);
+    res.once("error", failed);
+  });
+}
+
 export async function fanOutReconciledWorkspaceUpdates(input: {
   sessions: Iterable<{
     syncWorkspaceGitObserversForExternalWorkspaceIds(workspaceIds: Iterable<string>): Promise<void>;
@@ -120,6 +147,7 @@ import { createGitHubService } from "../services/github-service.js";
 import { createPaseoWorktree as createRegisteredPaseoWorktree } from "./paseo-worktree-service.js";
 import { createWorkspaceProvisioningService } from "./session/workspace-provisioning/workspace-provisioning-service.js";
 import { createPaseoWorktreeWorkflow } from "./worktree-session.js";
+import { fileRevision } from "./file-explorer/service.js";
 import { DownloadTokenStore } from "./file-download/token-store.js";
 import { formatAttachmentContentDisposition } from "./file-download/content-disposition.js";
 import type { OpenAiSpeechProviderConfig } from "./speech/providers/openai/config.js";
@@ -254,6 +282,7 @@ import {
   type OwnerListener,
 } from "./owner-ipc.js";
 import { createWebUiMiddleware } from "./web-ui.js";
+import { AgentAutoName } from "./agent-auto-name.js";
 import { WorkspaceAutoName } from "./workspace-auto-name.js";
 import { createGitMutationService } from "./session/git-mutation/git-mutation-service.js";
 import { workspaceIdsOnCheckout } from "./workspace-directory.js";
@@ -1184,36 +1213,45 @@ async function assemblePaseoDaemon({
     let fileHandle: Awaited<ReturnType<typeof open>> | null = null;
     try {
       fileHandle = await open(entry.absolutePath, DOWNLOAD_OPEN_FLAGS);
-      const fileStats = await fileHandle.stat();
-      if (res.destroyed) {
+      const fileStats = await fileHandle.stat({ bigint: true });
+      if (res.destroyed) return;
+      if (entry.revision && entry.revision !== fileRevision(fileStats)) {
+        res.status(409).json({ error: "File changed during download" });
         return;
       }
       if (!fileStats.isFile()) {
         res.status(404).json({ error: "File not found" });
         return;
       }
-
       res.setHeader("Content-Type", entry.mimeType);
       res.setHeader("Content-Disposition", formatAttachmentContentDisposition(entry.fileName));
       res.setHeader("Content-Length", fileStats.size.toString());
-
-      const stream = fileHandle.createReadStream();
-      fileHandle = null;
-      res.once("close", () => stream.destroy());
-      stream.on("error", (err) => {
-        logger.error({ err }, "Failed to stream download");
-        if (!res.headersSent) {
-          res.status(500).json({ error: "Failed to read file" });
-        } else {
-          res.end();
+      const stream = fileHandle.createReadStream({ autoClose: false, highWaterMark: 256 * 1024 });
+      const disconnected = () => stream.destroy(new Error("Download connection closed"));
+      res.once("close", disconnected);
+      try {
+        let held: Buffer | null = null;
+        let bytes = 0;
+        for await (const block of stream) {
+          if (held) await writeDownloadBlock(res, held);
+          held = Buffer.from(block);
+          bytes += held.length;
         }
-      });
-      stream.pipe(res);
+        if (
+          bytes !== Number(fileStats.size) ||
+          fileRevision(await fileHandle.stat({ bigint: true })) !== fileRevision(fileStats)
+        )
+          throw new Error("File changed during download");
+        if (held) await writeDownloadBlock(res, held);
+        res.end();
+      } finally {
+        res.removeListener("close", disconnected);
+        stream.destroy();
+      }
     } catch (err) {
       logger.error({ err }, "Failed to download file");
-      if (!res.headersSent) {
-        res.status(404).json({ error: "File not found" });
-      }
+      if (!res.headersSent) res.status(404).json({ error: "File not found" });
+      else res.destroy();
     } finally {
       await fileHandle?.close().catch(() => undefined);
     }
@@ -1565,8 +1603,18 @@ async function assemblePaseoDaemon({
   const emitExternalSessionMessage = (message: SessionOutboundMessage) => {
     wsServer?.broadcast(wrapSessionMessage(message));
   };
+  const agentAutoName = new AgentAutoName({
+    agentManager,
+    agentStorage,
+    workspaceGitService,
+    projectConfigStore,
+    providerSnapshotManager,
+    logger,
+    readDaemonConfig: () => ({ metadataGeneration: daemonConfigStore.get().metadataGeneration }),
+  });
   const workspaceAutoName = new WorkspaceAutoName({
     agentManager,
+    agentStorage,
     workspaceRegistry,
     workspaceGitService,
     projectConfigStore,
@@ -2465,6 +2513,7 @@ async function assemblePaseoDaemon({
                 relayConfig: dependencies.serverFeatureOverrides?.relayConfig,
                 startPaused: true,
                 workspaceFileObserver,
+                agentAutoName,
                 projectConfigStore,
                 database,
               },

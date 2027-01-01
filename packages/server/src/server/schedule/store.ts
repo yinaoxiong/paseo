@@ -3,6 +3,8 @@ import { mkdir, readFile, readdir, rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import type { Logger } from "pino";
 import {
+  CompatibleStoredScheduleSchema,
+  normalizeScheduleTarget,
   StoredScheduleSchema,
   type ScheduleSummary,
   type ScheduleTarget,
@@ -125,14 +127,15 @@ function parseStoredSchedule(
   } catch (error) {
     return { success: false, error };
   }
-  const parsed = StoredScheduleSchema.safeParse(json);
-  if (!parsed.success) {
-    return parsed;
-  }
+  const parsed = CompatibleStoredScheduleSchema.safeParse(json);
+  if (!parsed.success) return parsed;
   if (!isValidScheduleId(parsed.data.id)) {
     return { success: false, error: new InvalidScheduleIdError(parsed.data.id) };
   }
-  return parsed;
+  return {
+    success: true,
+    data: { ...parsed.data, target: normalizeScheduleTarget(parsed.data.target) },
+  };
 }
 
 async function readScheduleFile(filePath: string): Promise<string | null> {

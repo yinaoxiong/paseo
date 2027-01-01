@@ -54,6 +54,7 @@ import type { PaseoToolDefinition } from "./types.js";
 const SERVER_ID = "server-local";
 const CALLER_AGENT_ID = "11111111-1111-4111-8111-111111111111";
 const TARGET_AGENT_ID = "22222222-2222-4222-8222-222222222222";
+const UNARCHIVE_TARGET_AGENT_ID = "99999999-9999-4999-8999-999999999999";
 const WORKSPACE_ID = "wks-local-1";
 const PROJECT_ID = "prj-local-1";
 const REPO_CWD = createTempDirSync("paseo-conformance-repo-", { cleanup: "manual" });
@@ -412,6 +413,7 @@ function createConformanceDeps(options?: {
     updateAgentMetadata: async () => {},
     getActiveCaller: () => null,
     archiveAgentForClient: async () => ({ archivedAt: NOW_ISO }),
+    unarchiveAgent: async (agentId: string) => ({ agentId, archivedAt: null, changed: true }),
     cancelAgentRun: async () => ({ status: "settled" }),
     closeAgent: async () => {},
     stopPendingResume: async () => {},
@@ -446,6 +448,7 @@ function createConformanceDeps(options?: {
     | "updateAgentMetadata"
     | "getActiveCaller"
     | "archiveAgentForClient"
+    | "unarchiveAgent"
     | "cancelAgentRun"
     | "closeAgent"
     | "stopPendingResume"
@@ -475,6 +478,25 @@ function createConformanceDeps(options?: {
     | "listByWorkspaces"
     | "lastUserMessageAtByWorkspace"
   > as unknown as AgentStorage;
+  const baseAgentStorageGet = agentStorage.get;
+  agentStorage.get = async (agentId: string) =>
+    agentId === UNARCHIVE_TARGET_AGENT_ID
+      ? {
+          id: UNARCHIVE_TARGET_AGENT_ID,
+          provider: "claude",
+          cwd: REPO_CWD,
+          workspaceId: WORKSPACE_ID,
+          title: "Unarchive Target Agent",
+          createdAt: NOW_ISO,
+          updatedAt: NOW_ISO,
+          lastStatus: "idle" as const,
+          labels: {},
+          metadata: {},
+          config: {},
+        }
+      : baseAgentStorageGet(agentId);
+  agentStorage.listIdsByPrefix = async (prefix: string) =>
+    UNARCHIVE_TARGET_AGENT_ID.startsWith(prefix.toLowerCase()) ? [UNARCHIVE_TARGET_AGENT_ID] : [];
 
   const providerEntries = [
     {
@@ -770,6 +792,7 @@ const TOOL_INPUTS: Record<string, Record<string, unknown>> = {
   list_agents: {},
   cancel_agent: { agentId: TARGET_AGENT_ID },
   archive_agent: { agentId: TARGET_AGENT_ID },
+  unarchive_agent: { agentId: UNARCHIVE_TARGET_AGENT_ID },
   kill_agent: { agentId: TARGET_AGENT_ID },
   update_agent: { agentId: TARGET_AGENT_ID, name: "Renamed Agent" },
   set_agent_mode: { agentId: TARGET_AGENT_ID, modeId: "default" },

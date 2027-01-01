@@ -21,16 +21,19 @@ import { InvalidScheduleIdError, ScheduleStore } from "./store.js";
 
 export { InvalidScheduleIdError };
 import { computeNextRunAt, validateScheduleCadence } from "./cron.js";
-import { foldFeatureValues } from "../agent/option-controls.js";
-import type {
-  CreateScheduleInput,
-  ScheduleExecutionResult,
-  ScheduleRun,
-  ScheduleSummary,
-  ScheduleTarget,
-  StoredSchedule,
-  UpdateScheduleInput,
-  UpdateScheduleNewAgentConfig,
+import {
+  CompatibleScheduleTargetSchema,
+  normalizeScheduleTarget,
+  normalizeScheduleUpdateConfig,
+  type CreateScheduleInput,
+  type ScheduleExecutionResult,
+  type ScheduleRun,
+  type ScheduleSummary,
+  type ScheduleTarget,
+  type StoredSchedule,
+  type UpdateScheduleInput,
+  type UpdateScheduleNewAgentConfig,
+  type UpdateScheduleNewAgentConfigInput,
 } from "@getpaseo/protocol/schedule/types";
 import type { FirstAgentContext } from "@getpaseo/protocol/messages";
 
@@ -112,11 +115,35 @@ function normalizePrompt(prompt: string): string {
   return trimmed;
 }
 
+// Reset dependent settings before applying explicit values from the same patch.
+function resetChangedScheduleIdentity(
+  config: Extract<ScheduleTarget, { type: "new-agent" }>["config"],
+  patch: UpdateScheduleNewAgentConfig,
+): void {
+  const providerChanged = patch.provider !== undefined && patch.provider.trim() !== config.provider;
+  const modelChanged =
+    patch.model !== undefined && (patch.model?.trim() || undefined) !== config.model;
+  if (providerChanged) {
+    delete config.model;
+    delete config.modeId;
+  }
+  if (providerChanged || modelChanged) {
+    delete config.thinkingOptionId;
+    delete config.providerOptions;
+  }
+}
+
 function applyNewAgentConfig(
   target: Extract<ScheduleTarget, { type: "new-agent" }>,
-  patch: UpdateScheduleNewAgentConfig,
+  input: UpdateScheduleNewAgentConfigInput,
 ): Extract<ScheduleTarget, { type: "new-agent" }> {
+  const patch = normalizeScheduleUpdateConfig(input);
   const config = { ...target.config };
+  resetChangedScheduleIdentity(config, patch);
+  if (patch.providerOptions !== undefined) {
+    if (patch.providerOptions === null) delete config.providerOptions;
+    else config.providerOptions = patch.providerOptions;
+  }
   if (patch.provider !== undefined) {
     const trimmed = patch.provider.trim();
     if (!trimmed) {
@@ -422,7 +449,7 @@ export class ScheduleService {
     return this.createScheduleRecord(input, {
       name: trimOptionalName(input.name),
       prompt,
-      target: input.target,
+      target: normalizeScheduleTarget(CompatibleScheduleTargetSchema.parse(input.target)),
     });
   }
 
@@ -464,11 +491,11 @@ export class ScheduleService {
     const name = trimOptionalName(input.name);
     const prompt = normalizePrompt(input.prompt);
     validateScheduleCadence(input.cadence);
+    const inputTarget = normalizeScheduleTarget(CompatibleScheduleTargetSchema.parse(input.target));
     if (name === null) {
-      return this.createScheduleRecord(input, { name, prompt, target: input.target });
+      return this.createScheduleRecord(input, { name, prompt, target: inputTarget });
     }
 
-    const inputTarget = input.target;
     return this.store.upsertByNameAndTarget(name, inputTarget, {
       create: async () => {
         return this.buildScheduleRecord(input, { name, prompt, target: inputTarget });
@@ -1263,8 +1290,7 @@ function buildScheduleAgentConfig(
     model: config.model,
     thinkingOptionId: config.thinkingOptionId,
     title: config.title,
-    // COMPAT(featureValues): added in v0.15.0, remove after 2027-05-01.
-    providerOptions: foldFeatureValues(config).providerOptions,
+    providerOptions: config.providerOptions,
     systemPrompt: config.systemPrompt,
     mcpServers: config.mcpServers as AgentSessionConfig["mcpServers"],
   };

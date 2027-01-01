@@ -1,3 +1,4 @@
+import { CODEX_MCP_PERSIST_ACTIONS } from "../providers/codex-mcp-actions.js";
 import type { ChangeRequestWatches } from "../change-request-watches/index.js";
 import { changeRequestStatusSchema } from "../../../services/change-request-source.js";
 import { registerPluginTools } from "./plugin-tools.js";
@@ -45,6 +46,7 @@ import type { DaemonConfigStore } from "../../daemon-config-store.js";
 import { normalizeDaemonToolGroups, type ResolvedDaemonToolsConfig } from "../../tools-config.js";
 import { BUILTIN_TOOL_METADATA, type BuiltInToolName } from "./tool-metadata.js";
 import { featuresFromControls } from "@getpaseo/protocol/option-controls";
+import { withLegacyProfileFeatureValues } from "../option-controls.js";
 import {
   AgentFeatureSchema,
   AgentPermissionRequestPayloadSchema,
@@ -88,12 +90,20 @@ import {
   type ScheduleService,
 } from "../../schedule/service.js";
 import {
-  ScheduleRunSchema,
+  normalizeScheduleUpdateConfig,
   ScheduleSummarySchema,
-  StoredScheduleSchema,
   type ScheduleCadence,
+  type ScheduleTarget,
   type UpdateScheduleInput,
 } from "@getpaseo/protocol/schedule/types";
+import {
+  SCHEDULE_LOG_DEFAULT_LIMIT,
+  SCHEDULE_LOG_MAX_LIMIT,
+  ScheduleInspectPayloadSchema,
+  ScheduleLogsPayloadSchema,
+  projectScheduleLogs,
+  toScheduleInspectPayload,
+} from "../../schedule/log-projection.js";
 import type { ProviderSnapshotManager } from "../provider-snapshot-manager.js";
 import {
   AgentModelSchema,
@@ -103,6 +113,7 @@ import {
   normalizeSystemPrompt,
   ProviderModeSchema,
   ProviderSummarySchema,
+  normalizeMcpAgentLabels,
   parseDurationString,
   resolveRequiredProviderModel,
   sanitizePermissionRequest,
@@ -114,9 +125,11 @@ import {
   sendPromptToAgent,
   waitForAgentRunStartWithTimeout,
 } from "../agent-prompt.js";
+import { resolveAdapter } from "../option-controls.js";
 import { respondToAgentPermission } from "../permission-response.js";
 import {
   archiveAgentCommand,
+  unarchiveAgentCommand,
   cancelAgentRunCommand,
   closeAgentCommand,
   updateAgentCommand,
@@ -508,6 +521,18 @@ function resolveScheduleUpdateProviderAndModel(params: {
   };
 }
 
+interface ScheduleCreateSettings {
+  archiveOnFinish?: boolean;
+  provider?: string;
+  cwd?: string;
+  isolation?: "local" | "worktree";
+  mode?: string | null;
+  thinking?: string | null;
+  features?: Record<string, unknown> | null;
+  providerOptions?: Record<string, unknown> | null;
+  inheritCallerSettings?: boolean;
+}
+
 interface ScheduleUpdateToolInput {
   id: string;
   every?: string;
@@ -519,6 +544,9 @@ interface ScheduleUpdateToolInput {
   provider?: string;
   model?: string | null;
   mode?: string | null;
+  thinking?: string | null;
+  features?: Record<string, unknown> | null;
+  providerOptions?: Record<string, unknown> | null;
   cwd?: string;
   archiveOnFinish?: boolean;
   expiresIn?: string;
@@ -656,13 +684,16 @@ function buildScheduleUpdateInput(
     provider: input.provider,
     model: input.model,
   });
-  const newAgentConfig = {
+  const newAgentConfig = normalizeScheduleUpdateConfig({
     ...(providerModelPatch.provider !== undefined ? { provider: providerModelPatch.provider } : {}),
     ...(providerModelPatch.model !== undefined ? { model: providerModelPatch.model } : {}),
     ...(input.mode !== undefined ? { modeId: input.mode } : {}),
+    ...(input.thinking !== undefined ? { thinkingOptionId: input.thinking } : {}),
+    providerOptions: input.providerOptions,
+    featureValues: input.features,
     ...(input.cwd !== undefined ? { cwd: resolveScheduleCwd(getBaseCwd(), input.cwd) } : {}),
     ...(input.archiveOnFinish !== undefined ? { archiveOnFinish: input.archiveOnFinish } : {}),
-  };
+  });
 
   return {
     id: input.id,
@@ -858,7 +889,6 @@ function createToolCatalog(
       ? subscribedCreateGuidance(agentManager.canSteer(callerAgentId))
       : UNSUBSCRIBED_CREATE_GUIDANCE;
   }
-
   async function registerRemoteCreation(
     name: string,
     destination: string | undefined,
@@ -903,6 +933,9 @@ function createToolCatalog(
     ["get_agent_status", "getStatus"],
     ["get_agent_activity", "getActivity"],
     ["list_agents", "listAgents"],
+    ["list_profiles", "listProfiles"],
+    ["archive_agent", "archiveAgent"],
+    ["unarchive_agent", "unarchiveAgent"],
   ] as const satisfies ReadonlyArray<readonly [string, keyof HostOperations]>);
   const hostResolver = createHostResolver({
     serverId: options.serverId ?? "self",
@@ -926,7 +959,10 @@ function createToolCatalog(
       sendPrompt: (args, context) => localHostOperations.get("send_agent_prompt")!(args, context),
       getStatus: (args, context) => localHostOperations.get("get_agent_status")!(args, context),
       getActivity: (args, context) => localHostOperations.get("get_agent_activity")!(args, context),
+      listProfiles: (args, context) => localHostOperations.get("list_profiles")!(args, context),
       listAgents: (args, context) => localHostOperations.get("list_agents")!(args, context),
+      archiveAgent: (args, context) => localHostOperations.get("archive_agent")!(args, context),
+      unarchiveAgent: (args, context) => localHostOperations.get("unarchive_agent")!(args, context),
     },
   });
   const toolsConfig: ResolvedDaemonToolsConfig = options.toolsConfig ?? {
@@ -1005,16 +1041,22 @@ function createToolCatalog(
             structuredContent: {
               ...(response.structuredContent as object),
               ...remoteCreateMeta,
-              ...(destination ? { serverId: destination } : {}),
+              ...(destination && (name !== "list_profiles" || options.serverId)
+                ? { serverId: destination }
+                : {}),
             },
           };
         } catch (error) {
           if (!options.serverId) throw error;
+          const err = error instanceof Error ? error : new Error(String(error));
           const failure = {
             serverId: destination,
-            error: error instanceof Error ? error.message : String(error),
-            ...(error instanceof Error && "code" in error ? { code: error.code } : {}),
-            ...(error instanceof Error && "outcome" in error ? { outcome: error.outcome } : {}),
+            ...(name === "archive_agent" || name === "unarchive_agent"
+              ? { agentId: input.agentId }
+              : {}),
+            error: err.message,
+            ...("code" in err ? { code: err.code } : {}),
+            ...("outcome" in err ? { outcome: err.outcome } : {}),
           };
           return {
             isError: true,
@@ -1193,91 +1235,84 @@ function createToolCatalog(
     throw new PaseoToolInputError("workspaceId is required outside an agent-scoped session");
   }
 
-  const buildCallerAgentScheduleConfigExtras = (
-    callerAgent: NonNullable<ReturnType<typeof resolveCallerAgent>>,
-    resolvedProvider: string,
-  ): Record<string, unknown> => {
-    return {
-      ...(callerAgent.config.thinkingOptionId
-        ? { thinkingOptionId: callerAgent.config.thinkingOptionId }
-        : {}),
-      ...(callerAgent.provider === resolvedProvider && callerAgent.config.providerOptions
-        ? { providerOptions: callerAgent.config.providerOptions }
-        : {}),
-      ...(callerAgent.config.systemPrompt ? { systemPrompt: callerAgent.config.systemPrompt } : {}),
-      ...(callerAgent.config.mcpServers ? { mcpServers: callerAgent.config.mcpServers } : {}),
-    };
+  const inheritedScheduleOptions = (
+    caller: NonNullable<ReturnType<typeof resolveCallerAgent>>,
+    params: ScheduleCreateSettings,
+    sameModel: boolean,
+  ) => {
+    const inherited = { ...caller.config.providerOptions };
+    if (!sameModel || params.features !== undefined || params.providerOptions !== undefined) {
+      for (const control of caller.controls ?? []) delete inherited[control.key];
+    }
+    return Object.keys(inherited).length ? { providerOptions: inherited } : {};
   };
 
   const buildCallerAgentScheduleConfig = (
     callerAgent: NonNullable<ReturnType<typeof resolveCallerAgent>>,
-    params?: { provider?: string; cwd?: string },
-  ) => {
-    const hasProviderOverride = params?.provider !== undefined;
-    const resolvedProviderModel = hasProviderOverride
-      ? resolveScheduleProviderAndModel({
-          provider: params?.provider,
-          defaultProvider: callerAgent.provider,
-        })
-      : null;
-    const resolvedProvider = resolvedProviderModel?.provider ?? callerAgent.provider;
-    let resolvedModel: string | undefined;
-    if (resolvedProviderModel?.model) {
-      resolvedModel = resolvedProviderModel.model;
-    } else if (!hasProviderOverride && callerAgent.config.model) {
-      resolvedModel = callerAgent.config.model;
-    }
+    params: ScheduleCreateSettings,
+  ): Extract<ScheduleTarget, { type: "new-agent" }>["config"] => {
+    const resolved =
+      params.provider !== undefined
+        ? resolveScheduleProviderAndModel({
+            provider: params.provider,
+            defaultProvider: callerAgent.provider,
+          })
+        : { provider: callerAgent.provider, model: callerAgent.config.model };
+    const sameProvider = callerAgent.provider.trim() === resolved.provider;
+    // A missing/default model is not proof that two model-specific settings are compatible.
+    const sameModel =
+      sameProvider &&
+      !!resolved.model?.trim() &&
+      resolved.model.trim() === callerAgent.config.model?.trim();
+    const inherit = params.inheritCallerSettings !== false;
+    const inheritProvider = inherit && sameProvider;
+    const inheritModel = inherit && sameModel;
     return {
-      provider: resolvedProvider,
-      cwd: params?.cwd?.trim() ? resolveScheduleCwd(callerAgent.cwd, params.cwd) : callerAgent.cwd,
-      ...(callerAgent.currentModeId && callerAgent.provider === resolvedProvider
-        ? {
-            modeId: callerAgent.currentModeId,
-          }
+      provider: resolved.provider,
+      cwd: params.cwd?.trim() ? resolveScheduleCwd(callerAgent.cwd, params.cwd) : callerAgent.cwd,
+      ...(resolved.model ? { model: resolved.model } : {}),
+      ...(inheritProvider && callerAgent.currentModeId
+        ? { modeId: callerAgent.currentModeId }
         : {}),
-      ...(resolvedModel ? { model: resolvedModel } : {}),
-      ...buildCallerAgentScheduleConfigExtras(callerAgent, resolvedProvider),
+      ...(inheritProvider ? inheritedScheduleOptions(callerAgent, params, sameModel) : {}),
+      ...(inheritModel && callerAgent.config.thinkingOptionId
+        ? { thinkingOptionId: callerAgent.config.thinkingOptionId }
+        : {}),
     };
   };
 
-  const resolveNewAgentScheduleTarget = (params?: {
-    provider?: string;
-    cwd?: string;
-    isolation?: "local" | "worktree";
-    archiveOnFinish?: boolean;
-  }) => {
-    const archiveOnFinish =
-      params?.archiveOnFinish === undefined ? {} : { archiveOnFinish: params.archiveOnFinish };
+  const resolveNewAgentScheduleTarget = (params: ScheduleCreateSettings) => {
     const callerAgent = resolveCallerAgent();
-    if (callerAgent) {
-      return {
-        type: "new-agent" as const,
-        config: {
-          ...buildCallerAgentScheduleConfig(callerAgent, params),
-          ...(params?.isolation ? { isolation: params.isolation } : {}),
-          ...archiveOnFinish,
-        },
-      };
-    }
-
-    if (!params?.provider?.trim()) {
+    if (!callerAgent && !params.provider?.trim()) {
       throw new PaseoToolInputError("provider is required when target is new-agent");
     }
-
-    const resolvedProviderModel = resolveScheduleProviderAndModel({
-      provider: params?.provider,
-      defaultProvider: params.provider,
-    });
-    return {
-      type: "new-agent" as const,
-      config: {
-        provider: resolvedProviderModel.provider,
-        cwd: params?.cwd?.trim() ? expandUserPath(params.cwd) : process.cwd(),
-        ...(resolvedProviderModel.model ? { model: resolvedProviderModel.model } : {}),
-        ...(params?.isolation ? { isolation: params.isolation } : {}),
-        ...archiveOnFinish,
-      },
+    const config: Extract<ScheduleTarget, { type: "new-agent" }>["config"] = callerAgent
+      ? buildCallerAgentScheduleConfig(callerAgent, params)
+      : {
+          ...resolveScheduleProviderAndModel({
+            provider: params.provider,
+            defaultProvider: params.provider ?? "",
+          }),
+          cwd: params.cwd?.trim() ? expandUserPath(params.cwd) : process.cwd(),
+        };
+    if (params.isolation !== undefined) config.isolation = params.isolation;
+    if (params.archiveOnFinish !== undefined) config.archiveOnFinish = params.archiveOnFinish;
+    // undefined inherits; null explicitly removes the inherited override.
+    for (const [key, value] of [
+      ["modeId", params.mode],
+      ["thinkingOptionId", params.thinking],
+    ] as const) {
+      if (value === undefined) continue;
+      if (value === null) delete config[key];
+      else config[key] = value;
+    }
+    const providerOptions = {
+      ...config.providerOptions,
+      ...params.features,
+      ...params.providerOptions,
     };
+    if (Object.keys(providerOptions).length) config.providerOptions = providerOptions;
+    return { type: "new-agent" as const, config };
   };
 
   async function requireScheduleTarget(id: string, type: "agent" | "new-agent") {
@@ -2135,7 +2170,8 @@ function createToolCatalog(
         resolvedArgs.kind === "agent-scoped" ? (parsedArgs.subscribe ?? !detached) : false;
       const selectedProvider = resolveRequiredProviderModel(parsedArgs.provider).provider;
       const createConfig = resolveCreateAgentConfig(selectedProvider, settings.systemPrompt);
-      callerPolicy.assertMutableLabels(parsedArgs.labels);
+      const normalizedLabels = normalizeMcpAgentLabels(parsedArgs.labels);
+      callerPolicy.assertMutableLabels(normalizedLabels);
       const { snapshot } = await createAgentCommand(
         {
           agentManager,
@@ -2162,7 +2198,7 @@ function createToolCatalog(
           thinking: settings.thinkingOptionId,
           providerOptions: settings.features,
           labels: {
-            ...parsedArgs.labels,
+            ...normalizedLabels,
             ...(callerAgentId && !detached && options.serverId
               ? { "paseo.parent-server-id": options.serverId }
               : {}),
@@ -2906,13 +2942,21 @@ function createToolCatalog(
     {
       title: "List agents",
       description:
-        "List recent agents as compact summaries across the host. Supports search query, workspaceId, cwd, statuses, and labels filtering, bounded by limit (default 20, max 100).",
+        "List recent agents as compact summaries across the host. Supports search query, agentIds, workspaceId, cwd, statuses, and labels filtering, bounded by limit (default 20, max 100).",
       inputSchema: {
         query: z
           .string()
           .optional()
           .describe(
             "Search query ranked across title, ID, directory path, workspace name, branch, project name, and provider/model.",
+          ),
+        agentIds: z
+          .array(z.string().trim().min(1))
+          .min(1)
+          .max(100)
+          .optional()
+          .describe(
+            "Filter to exact agent IDs (max 100). Respects includeArchived and includeBackground (both default to false).",
           ),
         workspaceId: z.string().min(1).optional().describe("Filter to an exact workspace ID."),
         cwd: z
@@ -2943,8 +2987,9 @@ function createToolCatalog(
           .positive()
           .max(100)
           .optional()
-          .default(20)
-          .describe("Maximum number of agents to return (default 20, max 100)."),
+          .describe(
+            "Maximum number of agents to return (default 20, or up to the unique agentIds count when agentIds is provided; max 100).",
+          ),
       },
       outputSchema: {
         agents: z.array(AgentDiscoveryItemSchema),
@@ -2954,24 +2999,37 @@ function createToolCatalog(
     },
     async ({
       query,
+      agentIds,
       workspaceId,
       cwd,
       statuses,
       labels,
       includeArchived = false,
       includeBackground = false,
-      limit = 20,
+      limit,
     }) => {
+      const normalizedLabels = normalizeMcpAgentLabels(labels);
+      const dedupedAgentIds: string[] | undefined =
+        agentIds !== undefined
+          ? Array.from(
+              new Set<string>(
+                (agentIds as string[]).map((id) => id.trim()).filter((id) => id.length > 0),
+              ),
+            )
+          : undefined;
+      const effectiveLimit =
+        limit ?? (dedupedAgentIds ? Math.min(Math.max(20, dedupedAgentIds.length), 100) : 20);
       const result = await getAgentDirectory().queryAgents({
         query: query?.trim() || undefined,
         order: "attention",
+        agentIds: dedupedAgentIds,
         workspaceId: workspaceId?.trim() || undefined,
         cwd: cwd?.trim() || undefined,
         statuses,
-        labels,
+        labels: normalizedLabels,
         includeArchived,
         includeBackground,
-        limit,
+        limit: effectiveLimit,
       });
 
       return {
@@ -3015,21 +3073,25 @@ function createToolCatalog(
     {
       title: "Archive agent",
       description:
-        "Archive an agent (soft-delete). The agent is interrupted if running and removed from the active list.",
+        "Archive an agent on the selected host (soft-delete). Running work is interrupted and the destination applies its ordinary child archive/detach rules. A lost response has an unknown outcome; inspect the same host and agent before retrying.",
       inputSchema: {
         agentId: AGENT_ID_INPUT_SCHEMA,
       },
       outputSchema: {
         success: z.boolean(),
+        agentId: z.string(),
+        archivedAt: z.string(),
+        serverId: z.string().optional(),
       },
     },
     async ({ agentId: requestedAgentId }) => {
       const agentId = await resolveToolAgentId(requestedAgentId);
-      await archiveAgentCommand(
+      const { archivedAt } = await archiveAgentCommand(
         {
           agentManager,
           agentStorage,
           logger: childLogger,
+          lockedCwd: callerContext?.lockedCwd,
         },
         agentId,
         {
@@ -3039,8 +3101,38 @@ function createToolCatalog(
       );
       return {
         content: [],
-        structuredContent: ensureValidJson({ success: true }),
+        structuredContent: ensureValidJson({ success: true, agentId, archivedAt }),
       };
+    },
+  );
+
+  registerTool(
+    "unarchive_agent",
+    {
+      title: "Unarchive agent",
+      description:
+        "Clear the selected agent's archive state without starting its provider or sending work. An active agent is a successful no-op. Restore an archived workspace or missing working directory separately. A lost response is unknown; inspect the same serverId and agentId before retrying. Restored metadata does not prove runtime health.",
+      inputSchema: { agentId: AGENT_ID_INPUT_SCHEMA },
+      outputSchema: {
+        success: z.boolean(),
+        agentId: z.string(),
+        archivedAt: z.null(),
+        changed: z.boolean(),
+        serverId: z.string().optional(),
+      },
+    },
+    async ({ agentId: requestedAgentId }) => {
+      const agentId = await resolveToolAgentId(requestedAgentId);
+      const result = await unarchiveAgentCommand(
+        {
+          agentManager,
+          agentStorage,
+          workspaceRegistry: options.workspaceRegistry,
+          lockedCwd: callerContext?.lockedCwd,
+        },
+        agentId,
+      );
+      return { content: [], structuredContent: ensureValidJson({ success: true, ...result }) };
     },
   );
 
@@ -3085,7 +3177,8 @@ function createToolCatalog(
     },
     async ({ agentId: requestedAgentId, name, labels, settings }) => {
       const agentId = await resolveToolAgentId(requestedAgentId);
-      callerPolicy.assertMutableLabels(labels);
+      const normalizedLabels = normalizeMcpAgentLabels(labels);
+      callerPolicy.assertMutableLabels(normalizedLabels);
       await callerPolicy.assertSelfWithinCeiling({
         agentId,
         modeId: settings?.modeId,
@@ -3103,7 +3196,7 @@ function createToolCatalog(
         await agentManager.applyAgentConfig(agentId, configPatch);
       }
 
-      await updateAgentCommand({ agentManager }, { agentId, name, labels });
+      await updateAgentCommand({ agentManager }, { agentId, name, labels: normalizedLabels });
 
       return {
         content: [],
@@ -3554,6 +3647,41 @@ function createToolCatalog(
             .describe(
               "Archive each run's workspace and agent when the run ends. Defaults to true; pass false to keep them active.",
             ),
+          inheritCallerSettings: z
+            .boolean()
+            .optional()
+            .describe(
+              "Defaults to true. False disables copying caller mode, thinking, features and providerOptions; provider/model/cwd defaults still apply. systemPrompt and mcpServers are never copied.",
+            ),
+          mode: z
+            .string()
+            .trim()
+            .min(1)
+            .nullable()
+            .optional()
+            .describe(
+              "Explicit provider mode. Omitted inherits only within the same provider; null uses provider unattended defaults (not a request to disable auto approval).",
+            ),
+          thinking: z
+            .string()
+            .trim()
+            .min(1)
+            .nullable()
+            .optional()
+            .describe(
+              "Explicit thinking option ID. Omitted inherits only for the same known provider/model; null uses provider defaults.",
+            ),
+          features: z
+            .record(z.string(), z.unknown())
+            .nullable()
+            .optional()
+            .describe(
+              "Explicit feature overrides. Omitted inherits only for the same known provider/model; null or {} removes inherited overrides and uses provider unattended defaults.",
+            ),
+          providerOptions: z
+            .record(z.string(), z.unknown())
+            .optional()
+            .describe("Provider options. These keys take priority over the legacy features input."),
           maxRuns: z.number().int().positive().optional(),
           expiresIn: scheduleDurationInputSchema.optional(),
         })
@@ -3569,6 +3697,11 @@ function createToolCatalog(
       cwd,
       isolation,
       archiveOnFinish,
+      mode,
+      thinking,
+      features,
+      providerOptions,
+      inheritCallerSettings,
       maxRuns,
       expiresIn,
     }) => {
@@ -3577,13 +3710,24 @@ function createToolCatalog(
       }
 
       const expiresAt = buildScheduleExpiry(expiresIn);
+      const target = resolveNewAgentScheduleTarget({
+        provider,
+        cwd,
+        isolation,
+        archiveOnFinish,
+        mode,
+        thinking,
+        features,
+        providerOptions,
+        inheritCallerSettings,
+      });
       const schedule = await scheduleService.createOrReplace({
         prompt: prompt.trim(),
         cadence: buildCronScheduleCadence({
           cron,
           ...(timezone !== undefined ? { timezone } : {}),
         }),
-        target: resolveNewAgentScheduleTarget({ provider, cwd, isolation, archiveOnFinish }),
+        target,
         ...(name?.trim() ? { name: name.trim() } : {}),
         ...(maxRuns === undefined ? {} : { maxRuns }),
         ...(expiresAt === undefined ? {} : { expiresAt }),
@@ -3758,11 +3902,12 @@ function createToolCatalog(
     "inspect_schedule",
     {
       title: "Inspect schedule",
-      description: "Inspect a schedule and its run history.",
+      description:
+        "Inspect a schedule's definition, run counts, and most recent run preview. Use schedule_logs for history.",
       inputSchema: {
         id: z.string(),
       },
-      outputSchema: StoredScheduleSchema.shape,
+      outputSchema: ScheduleInspectPayloadSchema.shape,
     },
     async ({ id }) => {
       if (!scheduleService) {
@@ -3772,7 +3917,7 @@ function createToolCatalog(
       const schedule = await requireScheduleTarget(id, "new-agent");
       return {
         content: [],
-        structuredContent: ensureValidJson(schedule),
+        structuredContent: ensureValidJson(toScheduleInspectPayload(schedule)),
       };
     },
   );
@@ -3902,6 +4047,27 @@ function createToolCatalog(
             .nullable()
             .optional()
             .describe("New mode for new-agent target (null to clear)."),
+          thinking: z
+            .string()
+            .trim()
+            .min(1)
+            .nullable()
+            .optional()
+            .describe("New thinking option ID for new-agent target (null to clear)."),
+          features: z
+            .record(z.string(), z.unknown())
+            .nullable()
+            .optional()
+            .describe(
+              "Replace all feature overrides, not merge. Omitted preserves them; null or {} clears them and uses provider unattended defaults. Provider/model changes clear old features unless explicitly supplied.",
+            ),
+          providerOptions: z
+            .record(z.string(), z.unknown())
+            .nullable()
+            .optional()
+            .describe(
+              "Replace provider options. Null or {} clears them, and these keys take priority over legacy features.",
+            ),
           cwd: z.string().trim().min(1).optional().describe("New cwd for new-agent target."),
           archiveOnFinish: z
             .boolean()
@@ -3914,7 +4080,7 @@ function createToolCatalog(
         })
         .passthrough()
         .superRefine(addScheduleCadenceIssue),
-      outputSchema: StoredScheduleSchema.shape,
+      outputSchema: ScheduleSummarySchema.shape,
     },
     async (input) => {
       if (!scheduleService) {
@@ -3928,7 +4094,7 @@ function createToolCatalog(
 
       return {
         content: [],
-        structuredContent: ensureValidJson(schedule),
+        structuredContent: ensureValidJson(toScheduleSummary(schedule)),
       };
     },
   );
@@ -3937,24 +4103,54 @@ function createToolCatalog(
     "schedule_logs",
     {
       title: "Schedule logs",
-      description: "Get the run history (logs) for a schedule.",
+      description:
+        "Return a page of schedule run history, newest first. Defaults to 20 runs with truncated output. Pass runId for one run, status to filter, and before (the previous page's nextBefore) to page older runs.",
       inputSchema: {
         id: z.string(),
+        limit: z
+          .number()
+          .int()
+          .positive()
+          .max(SCHEDULE_LOG_MAX_LIMIT)
+          .optional()
+          .default(SCHEDULE_LOG_DEFAULT_LIMIT)
+          .describe("Maximum runs to return. Defaults to 20, maximum 100."),
+        before: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Continue after this run id. Use the previous page's nextBefore."),
+        status: z
+          .enum(["running", "succeeded", "failed"])
+          .optional()
+          .describe("Only include runs with this status."),
+        runId: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            "Return this one run with a larger output cap. Ignores limit, before, and status.",
+          ),
       },
-      outputSchema: {
-        runs: z.array(ScheduleRunSchema),
-      },
+      outputSchema: ScheduleLogsPayloadSchema.shape,
     },
-    async ({ id }) => {
+    async ({ id, limit = SCHEDULE_LOG_DEFAULT_LIMIT, before, status, runId }) => {
       if (!scheduleService) {
         throw new Error("Schedule service is not configured");
       }
 
-      await requireScheduleTarget(id, "new-agent");
-      const runs = await scheduleService.logs(id);
+      const schedule = await requireScheduleTarget(id, "new-agent");
       return {
         content: [],
-        structuredContent: ensureValidJson({ runs }),
+        structuredContent: ensureValidJson(
+          projectScheduleLogs({
+            runs: schedule.runs,
+            limit,
+            ...(before === undefined ? {} : { before }),
+            ...(status === undefined ? {} : { status }),
+            ...(runId === undefined ? {} : { runId }),
+          }),
+        ),
       };
     },
   );
@@ -3965,7 +4161,7 @@ function createToolCatalog(
       title: "Run schedule once",
       description: "Run a schedule immediately without changing its cron cadence.",
       inputSchema: { id: z.string().min(1) },
-      outputSchema: StoredScheduleSchema.shape,
+      outputSchema: ScheduleSummarySchema.shape,
     },
     async ({ id }) => {
       if (!scheduleService) {
@@ -3975,7 +4171,7 @@ function createToolCatalog(
       const schedule = await runScheduleAction(() => scheduleService.runOnce(id));
       return {
         content: [],
-        structuredContent: ensureValidJson(schedule),
+        structuredContent: ensureValidJson(toScheduleSummary(schedule)),
       };
     },
   );
@@ -4043,9 +4239,12 @@ function createToolCatalog(
         "to `settings.systemPrompt`, and `options` to `settings.features`. " +
         "Returns an empty list if none are configured. When host usage reporting is enabled, " +
         "usage is keyed by report ID and matching profiles reference it in usageReportIds. " +
-        "Factor usage, exhaustion, reset times and staleness into profile choice alongside notes.",
+        "Factor usage, exhaustion, reset times and staleness into profile choice alongside notes. " +
+        "Pass serverId from list_hosts to read a connected host's profiles and best-effort usage. " +
+        "Omit it for this host. A failed remote lookup never returns local profiles.",
       inputSchema: {},
       outputSchema: {
+        serverId: z.string().optional(),
         usage: z.record(z.string(), CompactUsageReportSchema).optional(),
         profiles: z.array(
           AgentProfileSchema.extend({ usageReportIds: z.array(z.string()).optional() }),
@@ -4053,7 +4252,11 @@ function createToolCatalog(
       },
     },
     async () => {
-      const profiles = daemonConfigStore?.get().agentProfiles ?? [];
+      // The MCP boundary must preserve the same legacy alias as the config RPC:
+      // installed orchestrators still copy featureValues into settings.features.
+      const profiles = (daemonConfigStore?.get().agentProfiles ?? []).map(
+        withLegacyProfileFeatureValues,
+      );
       let output: {
         usage?: Record<string, z.infer<typeof CompactUsageReportSchema>>;
         profiles: typeof profiles;
@@ -4150,14 +4353,21 @@ function createToolCatalog(
     {
       title: "Get agent activity",
       description:
-        "Return recent agent timeline entries as a curated summary. Defaults to the newest 200 entries when limit is omitted.",
+        "Return recent agent timeline entries as a curated summary (defaults to newest 200), or only the full latest assistant message when finalMessageOnly is true.",
       inputSchema: {
         agentId: AGENT_ID_INPUT_SCHEMA,
         limit: z
           .number()
           .optional()
           .describe(
-            "Maximum number of most recent activities to include. Defaults to 200 when omitted; pass a larger positive number to include more.",
+            "Maximum number of most recent activities to include. Defaults to 200 when omitted; pass a larger positive number to include more. Ignored when finalMessageOnly is true.",
+          ),
+        finalMessageOnly: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe(
+            "When true, return only the full text of the latest assistant message without tool calls, reasoning, or activity headers (defaults to false).",
           ),
       },
       outputSchema: {
@@ -4167,7 +4377,7 @@ function createToolCatalog(
         content: z.string(),
       },
     },
-    async ({ agentId: requestedAgentId, limit }) => {
+    async ({ agentId: requestedAgentId, limit, finalMessageOnly = false }) => {
       const agentId = await resolveToolAgentId(requestedAgentId);
       const source = await loadAgentHistory(agentId, {
         agentManager,
@@ -4179,16 +4389,28 @@ function createToolCatalog(
         }
         throw error;
       });
+      const currentModeId =
+        source.kind === "live"
+          ? (agentManager.getAgent(agentId) ?? source.agent).currentModeId
+          : (source.record.lastModeId ?? null);
       const head = await agentManager.describeTimeline(agentId);
+      if (finalMessageOnly) {
+        const finalMessage = (await agentManager.getLastAssistantMessage(agentId))?.trim();
+        return {
+          content: [],
+          structuredContent: ensureValidJson({
+            agentId,
+            updateCount: head.size,
+            content: finalMessage || "No assistant message to display.",
+            currentModeId: currentModeId ?? null,
+          }),
+        };
+      }
       const activity = await summarizeRecentAgentActivity({
         head,
         limit,
         walkBack: (walkOptions) => agentManager.walkTimelineBack(agentId, walkOptions),
       });
-      const currentModeId =
-        source.kind === "live"
-          ? (agentManager.getAgent(agentId) ?? source.agent).currentModeId
-          : (source.record.lastModeId ?? null);
 
       return {
         content: [],
@@ -4285,6 +4507,29 @@ function createToolCatalog(
     async ({ agentId: requestedAgentId, requestId, response }) => {
       const agentId = await resolveToolAgentId(requestedAgentId);
       await callerPolicy.assertDescendant({ agentId }, "respond to permissions for");
+      if (
+        callerAgentId &&
+        response.behavior === "allow" &&
+        CODEX_MCP_PERSIST_ACTIONS.some(({ id }) => id === response.selectedActionId)
+      ) {
+        const agent = agentManager.getAgent(agentId);
+        if (agent) {
+          const { providerDefinitions } = providerSnapshotManager.getAgentManagerProviderState();
+          const adapter = resolveAdapter({
+            provider: agent.provider,
+            extendsOf: (id) => providerDefinitions[id]?.derivedFromProviderId,
+          });
+          // A pending request retains the provider that created it across registry updates.
+          if (
+            adapter === "codex" ||
+            agent.pendingPermissions.get(requestId)?.provider === "codex"
+          ) {
+            throw new PaseoToolInputError(
+              "Only the user may grant Codex approval beyond this request",
+            );
+          }
+        }
+      }
       await respondToAgentPermission({
         agentManager,
         agentId,

@@ -2,6 +2,36 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
 import { SessionDelivery } from "./index.js";
+import {
+  encodeFileTransferFrame,
+  FileTransferOpcode,
+} from "@getpaseo/protocol/binary-frames/index";
+
+test("streaming download frames belong only to their active requesting socket", async () => {
+  const delivery = new SessionDelivery(() => {});
+  const source = {};
+  const sibling = {};
+  delivery.attach(source, true);
+  delivery.attach(sibling, true);
+  const frame = encodeFileTransferFrame({
+    opcode: FileTransferOpcode.FileBegin,
+    requestId: "stream-owned",
+    metadata: { mime: "application/octet-stream", size: 0, encoding: "binary", modifiedAt: "" },
+  });
+  await delivery.request(
+    source,
+    { type: "fs.download.request", cwd: "/tmp", path: "empty", requestId: "stream-owned" },
+    async () => {
+      delivery.authorizeBinaryReply(frame, source);
+      expect(delivery.permitsBinary(source, frame)).toBe(true);
+      expect(delivery.permitsBinary(sibling, frame)).toBe(false);
+      await Promise.resolve();
+      expect(delivery.permitsBinary(source, frame)).toBe(true);
+    },
+  );
+  expect(delivery.permitsBinary(source, frame)).toBe(false);
+  await delivery.close();
+});
 
 function retainedPromiseBytes(cycles: number): number {
   const fixture = fileURLToPath(new URL("./test-utils/memory-repro.ts", import.meta.url));

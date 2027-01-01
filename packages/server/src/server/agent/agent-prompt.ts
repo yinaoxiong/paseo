@@ -377,7 +377,7 @@ export async function unarchiveAgentState(
   _agentStorage: AgentStorage,
   agentManager: AgentUnarchiveController,
   agentId: string,
-  updates?: { workspaceId?: string; labels?: Record<string, string | null> },
+  updates?: Parameters<AgentUnarchiveController["unarchiveSnapshot"]>[1],
 ): Promise<boolean> {
   const unarchived = await agentManager.unarchiveSnapshot(agentId, updates);
   if (!unarchived) return false;
@@ -621,6 +621,9 @@ export async function sendPreparedPromptToAgent(
 
   if (params.idleOnly && params.agentManager.hasInFlightRun(params.agentId)) {
     throw new AgentTurnBusyError(`Agent ${params.agentId} is running`);
+  }
+  if (params.agentManager.getAgent(params.agentId)?.resumePurpose === "history") {
+    await params.agentManager.prepareAgentForPrompt(params.agentId);
   }
   if (params.sessionMode) {
     try {

@@ -1,3 +1,4 @@
+import { createTempDirSync, removeTempDirSync } from "../test-utils/temp-dir.js";
 import { createFixedRelayControl } from "./test-utils/relay-control.js";
 import { createTerminalManager } from "../terminal/terminal-manager.js";
 import {
@@ -9054,7 +9055,7 @@ describe("session agent_update and agent_stream ordering", () => {
 
   test("archive_agent_request does not emit a stale remove when unarchive overtakes archiveAgentCommand before emitStoredRecord", async () => {
     const messages: SessionOutboundMessage[] = [];
-    const cwd = "/tmp/paseo-archive-unarchive-race";
+    const cwd = createTempDirSync("paseo-archive-unarchive-race-");
     const workspaceId = cwd;
     const project = createPersistedProjectRecord({
       projectId: cwd,
@@ -9129,14 +9130,24 @@ describe("session agent_update and agent_stream ordering", () => {
           };
           return { archivedAt };
         },
-        unarchiveSnapshot: async () => {
-          if (!storedRecord.archivedAt) return false;
+        unarchiveAgent: async (
+          id: string,
+          validate?: (record: StoredAgentRecord) => Promise<void>,
+        ) => {
+          if (!storedRecord.archivedAt) {
+            return { agentId: id, archivedAt: null, changed: false };
+          }
+          await validate?.(storedRecord);
           storedRecord = {
             ...storedRecord,
             archivedAt: null,
             updatedAt: "2026-12-01T10:06:00.000Z",
           };
-          return true;
+          emitManagerEvent?.({
+            type: "agent_state",
+            agent: makeRaceManagedAgent(storedRecord),
+          });
+          return { agentId: id, archivedAt: null, changed: true };
         },
         notifyAgentState: () => {
           emitManagerEvent?.({
@@ -9202,6 +9213,7 @@ describe("session agent_update and agent_stream ordering", () => {
       expect(updates).not.toContain("remove");
     } finally {
       await session.cleanup();
+      removeTempDirSync(cwd);
     }
   });
 
@@ -9357,7 +9369,7 @@ describe("session agent_update and agent_stream ordering", () => {
 
   test("concurrent agent.unarchive.request waits for an in-flight unarchive agent_update flush before responding", async () => {
     const messages: SessionOutboundMessage[] = [];
-    const cwd = "/tmp/paseo-concurrent-unarchive";
+    const cwd = createTempDirSync("paseo-concurrent-unarchive-");
     const workspaceId = cwd;
     const project = createPersistedProjectRecord({
       projectId: cwd,
@@ -9425,15 +9437,25 @@ describe("session agent_update and agent_stream ordering", () => {
         },
         effectiveOptionsFor: () => ({}),
         getAgent: () => null,
-        unarchiveSnapshot: async () => {
+        unarchiveAgent: async (
+          id: string,
+          validate?: (record: StoredAgentRecord) => Promise<void>,
+        ) => {
           unarchiveAttempts += 1;
-          if (!storedRecord.archivedAt) return false;
+          if (!storedRecord.archivedAt) {
+            return { agentId: id, archivedAt: null, changed: false };
+          }
+          await validate?.(storedRecord);
           storedRecord = {
             ...storedRecord,
             archivedAt: null,
             updatedAt: "2026-12-01T10:02:00.000Z",
           };
-          return true;
+          emitManagerEvent?.({
+            type: "agent_state",
+            agent: makeRaceManagedAgent(storedRecord),
+          });
+          return { agentId: id, archivedAt: null, changed: true };
         },
         notifyAgentState: () => {
           emitManagerEvent?.({
@@ -9459,7 +9481,7 @@ describe("session agent_update and agent_stream ordering", () => {
       workspaceRegistry: {
         get: async (id: string) => {
           if (id !== workspaceId) return null;
-          if (holdPlacementAfterSubscribe) {
+          if (holdPlacementAfterSubscribe && !storedRecord.archivedAt) {
             holdPlacementAfterSubscribe = false;
             markEnteredPlacement();
             await blockPlacement;
@@ -9513,6 +9535,7 @@ describe("session agent_update and agent_stream ordering", () => {
       expect(eventOrder.slice(1).sort()).toEqual(["req-unarchive-a", "req-unarchive-b"]);
     } finally {
       await session.cleanup();
+      removeTempDirSync(cwd);
     }
   });
 
@@ -9802,4 +9825,134 @@ describe("session snapshot lastSettledTurnId round-trip", () => {
       await session.cleanup();
     }
   });
+});
+
+test("unarchive RPC preserves the workspace restore error for a connected caller", async () => {
+  const messages: SessionOutboundMessage[] = [];
+  const agentId = "c9343ab4-b78b-488c-84f0-dabd7b764246";
+  const session = createSessionForTest({
+    messages,
+    agentManager: { getAgent: () => null, unarchiveAgent: vi.fn() },
+    agentStorage: {
+      get: vi.fn().mockResolvedValue({
+        id: agentId,
+        cwd: "/missing",
+        workspaceId: "archived-workspace",
+        archivedAt: "2026-12-03T00:00:00.000Z",
+      }),
+    },
+  });
+  await session.handleMessage({
+    type: "agent.unarchive.request",
+    requestId: "restore",
+    agentId,
+  });
+  expect(messages).toContainEqual(
+    expect.objectContaining({
+      type: "rpc_error",
+      payload: expect.objectContaining({
+        requestId: "restore",
+        code: "workspace_restore_required",
+        error: expect.stringContaining("archived-workspace"),
+      }),
+    }),
+  );
+});
+
+test("agent.unarchive.request rejects live internal agents without invoking unarchiveAgent", async () => {
+  const messages: SessionOutboundMessage[] = [];
+  const unarchiveAgent = vi.fn(async () => ({
+    agentId: "internal-live",
+    archivedAt: null,
+    changed: true,
+  }));
+  const session = createSessionForTest({
+    messages,
+    agentManager: {
+      getAgent: (agentId: string) =>
+        agentId === "internal-live" ? { id: "internal-live", internal: true } : null,
+      unarchiveAgent,
+    },
+    agentStorage: {
+      get: async () => null,
+    },
+  });
+
+  try {
+    await session.handleMessage({
+      type: "agent.unarchive.request",
+      agentId: "internal-live",
+      requestId: "req-unarchive-internal-private",
+    });
+
+    expect(unarchiveAgent).not.toHaveBeenCalled();
+    expect(messages).toContainEqual({
+      type: "agent.unarchive.response",
+      payload: {
+        requestId: "req-unarchive-internal-private",
+        agentId: "internal-live",
+        error: "Unknown agent 'internal-live'",
+      },
+    });
+  } finally {
+    await session.cleanup();
+  }
+});
+
+test("Session.cleanup immediately cancels active streaming file downloads without waiting for timeout", async () => {
+  const cwd = createTempDirSync("paseo-session-cleanup-download-");
+  const filePath = join(cwd, "large.bin");
+  writeFileSync(filePath, Buffer.alloc(1024 * 1024, 0x61));
+  const messages: SessionOutboundMessage[] = [];
+  const binaryMessages: Uint8Array[] = [];
+  let onFirstBinary: (() => void) | null = null;
+  const firstBinarySent = new Promise<void>((resolve) => {
+    onFirstBinary = resolve;
+  });
+  const trackedBinary: Uint8Array[] = new Proxy(binaryMessages, {
+    get(target, prop, receiver) {
+      if (prop === "push") {
+        return (...items: Uint8Array[]) => {
+          const len = target.push(...items);
+          onFirstBinary?.();
+          onFirstBinary = null;
+          return len;
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  const session = createSessionForTest({
+    messages,
+    binaryMessages: trackedBinary,
+  });
+
+  try {
+    const source = { kind: "ws-evicted" };
+    const downloadPromise = session.handleMessage(
+      {
+        type: "fs.download.request",
+        requestId: "req-cleanup-dl",
+        cwd,
+        path: "large.bin",
+      },
+      source,
+    );
+    await firstBinarySent;
+    const countAtCleanup = binaryMessages.length;
+    expect(countAtCleanup).toBeGreaterThan(0);
+
+    const startedAt = Date.now();
+    await session.cleanup();
+    await downloadPromise;
+    expect(Date.now() - startedAt).toBeLessThan(2000);
+    expect(binaryMessages.length).toBe(countAtCleanup);
+    expect(
+      messages.some(
+        (msg) => msg.type === "fs.download.response" && msg.payload.requestId === "req-cleanup-dl",
+      ),
+    ).toBe(true);
+  } finally {
+    removeTempDirSync(cwd);
+  }
 });

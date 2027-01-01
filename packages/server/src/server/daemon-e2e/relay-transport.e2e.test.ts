@@ -1,3 +1,5 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { createPaseoApi, type PaseoApi } from "@getpaseo/client";
 import { createHostClient } from "@getpaseo/client/node";
 import { hashSync } from "bcryptjs";
@@ -10,6 +12,7 @@ import {
 import {
   getDaemonAuthFailureReason,
   DaemonClient as HostClient,
+  type RelaySecurityMode,
 } from "@getpaseo/client/internal/daemon-client";
 import type { SessionOutboundMessage } from "@getpaseo/protocol/messages";
 import { describe, expect, test } from "vitest";
@@ -22,11 +25,19 @@ import net from "node:net";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { Buffer } from "node:buffer";
-import { createHash, randomBytes } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { mkdtemp, open, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import os from "node:os";
 
+import {
+  DiskDownloadDestination,
+  fileSha256,
+  recordDownloadProof,
+} from "../test-utils/file-download.js";
+
 import { generateLocalPairingOffer } from "../pairing-offer.js";
+import { ownerRequest } from "../test-utils/owner-request.js";
 import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
 import { FILE_EXPLORER_STREAM_CHUNK_BYTES } from "../file-explorer/service.js";
 import {
@@ -333,6 +344,16 @@ async function waitForCapturedLog(
   throw new Error(`Timed out waiting for captured log. Recent logs:\n${lines.slice(-20).join("")}`);
 }
 
+function relayImageBatch(decodedMiB: number): Array<{ data: string; mimeType: string }> {
+  // Preserve the aggregate Relay frame size while keeping individual images within the provider budget.
+  const bytesPerImage = 2 * 1024 * 1024;
+  const bytesTotal = decodedMiB * 1024 * 1024;
+  return Array.from({ length: Math.ceil(bytesTotal / bytesPerImage) }, (_, index) => {
+    const bytes = Math.min(bytesPerImage, bytesTotal - index * bytesPerImage);
+    return { data: "A".repeat(4 * Math.ceil(bytes / 3)), mimeType: "image/png" };
+  });
+}
+
 (shouldRunRelayE2e ? describe : describe.skip)("Relay transport (E2EE) - daemon E2E", () => {
   let relayPort: number;
   let localRelay: { child: ChildProcess; closed: Promise<void> } | null = null;
@@ -342,7 +363,13 @@ async function waitForCapturedLog(
   const externalRelayPort = Number(process.env.PASEO_RELAY_E2E_PORT ?? "");
   const usesExternalRelay = Number.isInteger(externalRelayPort) && externalRelayPort > 0;
 
-  const startRelay = async (options: { useLocalRelay?: boolean; port?: number } = {}) => {
+  const startRelay = async (
+    options: {
+      useLocalRelay?: boolean;
+      port?: number;
+      verifyReady?: typeof waitForRelayWebSocketReady;
+    } = {},
+  ) => {
     relayStdoutLines = [];
     if (usesExternalRelay) {
       relayPort = externalRelayPort;
@@ -361,6 +388,7 @@ async function waitForCapturedLog(
       "--live-reload=false",
       "--show-interactive-dev-session=false",
     ];
+    // Isolate by default: wrangler.toml points at a deployed upstream.
     if (options.useLocalRelay !== false) {
       relayArgs.push("--var", "PASEO_RELAY_UPSTREAM:");
     }
@@ -407,8 +435,18 @@ async function waitForCapturedLog(
       }
     });
 
-    relayPort = await waitForRelayListening(relayProcess);
-    await waitForRelayWebSocketReady(relayPort, 60000);
+    try {
+      relayPort = await waitForRelayListening(relayProcess);
+      await (options.verifyReady ?? waitForRelayWebSocketReady)(relayPort, 60000);
+    } catch (error) {
+      const [cleanup] = await Promise.allSettled([stopRelay()]);
+      if (cleanup.status === "rejected") {
+        throw Object.assign(new Error("Relay startup and owned cleanup failed", { cause: error }), {
+          cleanupError: cleanup.reason,
+        });
+      }
+      throw error;
+    }
   };
 
   const stopRelay = async () => {
@@ -419,6 +457,28 @@ async function waitForCapturedLog(
     await withTimeout(closed, 10000, "Local relay did not stop");
     expect(child.stderr?.closed).toBe(true);
   };
+
+  test.skipIf(usesExternalRelay)(
+    "local Relay fixture clears the upstream by default and retires a failed startup",
+    async () => {
+      const started = Promise.withResolvers<ChildProcess>();
+      const refusal = new Error("Fixture readiness refused");
+      await expect(
+        startRelay({
+          verifyReady: async () => {
+            if (!localRelay) throw new Error("Missing owned Relay process");
+            started.resolve(localRelay.child);
+            throw refusal;
+          },
+        }),
+      ).rejects.toBe(refusal);
+      const child = await started.promise;
+      expect(child.spawnargs).toContain("PASEO_RELAY_UPSTREAM:");
+      expect(child.exitCode !== null || child.signalCode !== null).toBe(true);
+      expect(localRelay).toBeNull();
+    },
+    30000,
+  );
 
   // Needs to stop and restart the relay, which only the spawned wrangler relay allows.
   test.skipIf(usesExternalRelay)(
@@ -564,6 +624,220 @@ async function waitForCapturedLog(
     120000,
   );
 
+  test.skipIf(usesExternalRelay)(
+    "host availability detects a silent encrypted path and daemon loss while Relay stays up",
+    async () => {
+      let a: Awaited<ReturnType<typeof createTestPaseoDaemon>> | undefined;
+      let b: Awaited<ReturnType<typeof createTestPaseoDaemon>> | undefined;
+      let origin: ReturnType<typeof createHostClient> | undefined;
+      let api: PaseoApi | undefined;
+      let wire: Awaited<ReturnType<typeof relayWire>> | undefined;
+      try {
+        await startRelay({ useLocalRelay: true });
+        b = await createTestPaseoDaemon({
+          relayEnabled: true,
+          relayEndpoint: `127.0.0.1:${relayPort}`,
+          relayUseTls: false,
+          relayPublicUseTls: false,
+          auth: { password: hashSync("availability-password", 4) },
+        });
+        a = await createTestPaseoDaemon();
+        origin = createHostClient(`127.0.0.1:${a.port}`, { clientId: crypto.randomUUID() });
+        await origin.connect();
+        api = createPaseoApi(origin);
+        const offer = decodeOfferFromFragmentUrl(
+          await getPairingOfferUrl({
+            paseoHome: b.paseoHome,
+            relayEnabled: true,
+            relayEndpoint: b.config.relayEndpoint,
+          }),
+        );
+        wire = await relayWire(relayPort);
+        const connection = new URL(`relay://127.0.0.1:${wire.port}/${offer.serverId}`);
+        connection.searchParams.set("key", offer.daemonPublicKeyB64);
+        connection.searchParams.set("password", "availability-password");
+        await api.hosts.add({ connection: connection.toString() });
+        await expect
+          .poll(async () => (await api!.hosts.list()).hosts[0]?.status, { timeout: 20000 })
+          .toBe("online");
+        const initial = (await api.hosts.list()).hosts[0]!;
+        let offlineAt: number | null = null;
+        const observation = api.hosts.observe();
+        await observation.ready;
+        observation.subscribe({
+          snapshot() {},
+          update: (message) => {
+            if (
+              message.type === "hosts.changed" &&
+              message.payload.directory.hosts[0]!.status === "offline"
+            )
+              offlineAt = Date.now();
+          },
+        });
+        const lostAt = Date.now();
+        wire.setBlackhole(true);
+        // No RPC is used as the liveness signal. List reads only the origin's registry.
+        await expect.poll(() => offlineAt, { timeout: 60000 }).toEqual(expect.any(Number));
+        const detectedAt = offlineAt!;
+        expect(detectedAt - lostAt).toBeLessThan(60000);
+        expect((await api.hosts.list()).hosts[0]!.lastOnlineAt).toBe(initial.lastOnlineAt);
+        // Relay and target HTTP remain up throughout the encrypted-path blackhole.
+        await waitForRelayWebSocketReady(relayPort, 10000);
+        const health = await fetch(`http://127.0.0.1:${b.port}/api/health`);
+        expect(health.status).toBe(200);
+        await health.arrayBuffer();
+        wire.setBlackhole(false);
+        await expect
+          .poll(async () => (await api!.hosts.list()).hosts[0]?.status, { timeout: 30000 })
+          .toBe("online");
+        const restored = (await api.hosts.list()).hosts[0]!;
+        expect(restored.serverId).toBe(initial.serverId);
+        expect(Date.parse(restored.lastOnlineAt!)).toBeGreaterThan(
+          Date.parse(initial.lastOnlineAt!),
+        );
+        offlineAt = null;
+        const stoppedAt = Date.now();
+        const stopping = b.close();
+        await expect.poll(() => offlineAt, { timeout: 10000 }).toEqual(expect.any(Number));
+        const stopDetectedAt = offlineAt!;
+        expect((await api.hosts.list()).hosts[0]!.status).not.toBe("online");
+        expect((await api.hosts.list()).hosts[0]!.lastOnlineAt).toBe(restored.lastOnlineAt);
+        await stopping;
+        await waitForRelayWebSocketReady(relayPort, 10000);
+        console.log(
+          JSON.stringify({
+            availabilityTiming: {
+              silentPathMs: detectedAt - lostAt,
+              daemonStopDetectionMs: stopDetectedAt - stoppedAt,
+              daemonShutdownMs: Date.now() - stoppedAt,
+            },
+          }),
+        );
+        await observation.release();
+      } finally {
+        await api?.dispose();
+        await origin?.close();
+        await a?.close();
+        await b?.close();
+        await wire?.close();
+        await stopRelay();
+      }
+    },
+    120000,
+  );
+
+  test("MCP archive routes to a password-protected host through local E2EE relay", async () => {
+    let a: Awaited<ReturnType<typeof createTestPaseoDaemon>> | undefined;
+    let b: Awaited<ReturnType<typeof createTestPaseoDaemon>> | undefined;
+    let origin: ReturnType<typeof createHostClient> | undefined;
+    let api: PaseoApi | undefined;
+    let remote: PaseoApi | undefined;
+    const mcp = new Client({ name: "relay-archive", version: "1" });
+    try {
+      await startRelay({ useLocalRelay: true });
+      b = await createTestPaseoDaemon({
+        relayEnabled: true,
+        relayEndpoint: `127.0.0.1:${relayPort}`,
+        relayUseTls: false,
+        relayPublicUseTls: false,
+        auth: { password: hashSync("archive-test-password", 4) },
+      });
+      a = await createTestPaseoDaemon();
+      origin = createHostClient(`127.0.0.1:${a.port}`, { clientId: crypto.randomUUID() });
+      await origin.connect();
+      api = createPaseoApi(origin);
+      const offerUrl = await getPairingOfferUrl({
+        paseoHome: b.paseoHome,
+        relayEnabled: true,
+        relayEndpoint: b.config.relayEndpoint,
+      });
+      const { serverId, daemonPublicKeyB64 } = decodeOfferFromFragmentUrl(offerUrl);
+      const connection = new URL(`relay://127.0.0.1:${relayPort}/${serverId}`);
+      connection.searchParams.set("key", daemonPublicKeyB64);
+      connection.searchParams.set("password", "archive-test-password");
+      await api.hosts.add({ connection: connection.toString() });
+      await expect
+        .poll(async () => (await api!.hosts.list()).hosts[0]?.status, { timeout: 20000 })
+        .toBe("online");
+      remote = await api.hosts.client(serverId);
+      const workspace = await remote.workspaces.create({
+        source: { kind: "directory", path: b.workDir },
+      });
+      const target = await workspace.agents.create({ config: { provider: "claude/claude-test" } });
+      const localWorkspace = await api.workspaces.create({
+        source: { kind: "directory", path: a.workDir },
+      });
+      await origin.createAgent({
+        agentId: target.id,
+        provider: "claude",
+        model: "claude-test",
+        cwd: a.workDir,
+        workspaceId: localWorkspace.id,
+      });
+      await mcp.connect(
+        new StreamableHTTPClientTransport(
+          new URL(`http://127.0.0.1:${a.port}/_internal/mcp/agents`),
+          {
+            requestInit: ownerRequest(a.ownerEndpoint!),
+          },
+        ),
+      );
+      const archived = await mcp.callTool({
+        name: "archive_agent",
+        arguments: { serverId, agentId: target.id },
+      });
+      expect(archived.isError).not.toBe(true);
+      const snapshot = (await remote.agents.ref(target.id).refresh())!.agent;
+      expect(snapshot.archivedAt).toEqual(expect.any(String));
+      expect(archived.structuredContent).toEqual({
+        success: true,
+        serverId,
+        agentId: target.id,
+        archivedAt: snapshot.archivedAt,
+      });
+      expect((await origin.fetchAgent(target.id))?.agent.archivedAt).toBeNull();
+      const again = await mcp.callTool({
+        name: "archive_agent",
+        arguments: { serverId, agentId: target.id },
+      });
+      expect(again.isError).not.toBe(true);
+      expect(again.structuredContent).toEqual(archived.structuredContent);
+      const restored = await mcp.callTool({
+        name: "unarchive_agent",
+        arguments: { serverId, agentId: target.id },
+      });
+      expect(restored.structuredContent).toEqual({
+        success: true,
+        serverId,
+        agentId: target.id,
+        archivedAt: null,
+        changed: true,
+      });
+      expect(b.daemon.agentManager.getAgent(target.id)).toBeNull();
+      const repeatedRestore = await mcp.callTool({
+        name: "unarchive_agent",
+        arguments: { serverId, agentId: target.id },
+      });
+      expect(repeatedRestore.structuredContent).toEqual({
+        success: true,
+        serverId,
+        agentId: target.id,
+        archivedAt: null,
+        changed: false,
+      });
+      expect((await remote.agents.ref(target.id).refresh())!.agent.archivedAt).toBeNull();
+      expect((await origin.fetchAgent(target.id))?.agent.archivedAt).toBeNull();
+    } finally {
+      await mcp.close();
+      await remote?.dispose();
+      await api?.dispose();
+      await origin?.close();
+      await a?.close();
+      await b?.close();
+      await stopRelay();
+    }
+  }, 90000);
+
   test("password-protected daemon refuses a relay client without the password", async () => {
     let daemon: Awaited<ReturnType<typeof createTestPaseoDaemon>> | undefined;
     const clients: HostClient[] = [];
@@ -614,6 +888,147 @@ async function waitForCapturedLog(
     }
   }, 90000);
 
+  test("streaming encrypted Relay downloads preserve bytes and keep terminal RPC responsive", async () => {
+    const password = randomBytes(24).toString("base64url");
+    const negotiatedSecurityModes: RelaySecurityMode[] = [];
+    await startRelay({ useLocalRelay: true });
+    const daemon = await createTestPaseoDaemon({
+      listen: "127.0.0.1",
+      relayEnabled: true,
+      relayEndpoint: `127.0.0.1:${relayPort}`,
+      relayUseTls: false,
+      relayPublicUseTls: false,
+      auth: { password: hashSync(password, 4) },
+    });
+    const cwd = await mkdtemp(path.join(tmpdir(), "relay-download-real-"));
+    let client: DaemonClient | null = null;
+    let terminalId: string | null = null;
+    try {
+      const offer = decodeOfferFromFragmentUrl(
+        await getPairingOfferUrl({
+          paseoHome: daemon.paseoHome,
+          relayEnabled: true,
+          relayEndpoint: daemon.config.relayEndpoint,
+          relayPublicEndpoint: daemon.config.relayPublicEndpoint,
+        }),
+      );
+      client = new DaemonClient({
+        url: buildRelayWebSocketUrl({
+          endpoint: `127.0.0.1:${relayPort}`,
+          useTls: false,
+          serverId: offer.serverId,
+          role: "client",
+        }),
+        password,
+        e2ee: {
+          enabled: true,
+          daemonPublicKeyB64: offer.daemonPublicKeyB64,
+          minimumMode: "protected",
+          onSecurityMode: (mode) => negotiatedSecurityModes.push(mode),
+        },
+        reconnect: { enabled: false },
+      });
+      const connectedClient = client;
+      await connectedClient.connect();
+      expect(negotiatedSecurityModes).toEqual(["protected"]);
+      expect(connectedClient.getLastServerInfoMessage()?.serverId).toBe(offer.serverId);
+      for (const input of [
+        { name: "empty.txt", bytes: new Uint8Array() },
+        { name: "中文 报告.txt", bytes: new TextEncoder().encode("Relay真实字节\n") },
+        { name: "bytes.bin", bytes: new Uint8Array([0, 255, 128, 13, 10]) },
+      ]) {
+        const source = path.join(cwd, input.name);
+        await writeFile(source, input.bytes);
+        const sink = new DiskDownloadDestination(`${source}.received`);
+        const metadata = await connectedClient.downloadFile({ cwd, path: input.name, sink });
+        expect(metadata.fileName).toBe(input.name);
+        await sink.commit();
+        expect(await fileSha256(sink.path)).toBe(await fileSha256(source));
+        await recordDownloadProof({
+          label: `relay-${input.bytes.byteLength}`,
+          sourcePath: source,
+          destination: sink,
+          transport: "relay",
+          checks: { securityMode: negotiatedSecurityModes.join(",") },
+        });
+      }
+
+      const large = path.join(cwd, "large.bin");
+      const file = await open(large, "wx");
+      const block = Buffer.alloc(256 * 1024);
+      for (let index = 0; index < block.length; index += 1) block[index] = index % 251;
+      try {
+        for (let index = 0; index < 512; index += 1) await file.writeFile(block);
+      } finally {
+        await file.close();
+      }
+      const project = await connectedClient.openProject(cwd);
+      if (!project.workspace) throw new Error(project.error ?? "No fixture workspace");
+      const created = await connectedClient.createTerminal(cwd, "download-response", undefined, {
+        workspaceId: project.workspace.id,
+      });
+      if (!created.terminal) throw new Error(created.error ?? "No fixture terminal");
+      terminalId = created.terminal.id;
+      const ownedTerminalId = terminalId;
+      const nonce = randomUUID();
+      const receipt = `relay_download_${nonce}`;
+      let checked = false;
+      let rpcMilliseconds = 0;
+      let terminalMilliseconds = 0;
+      const sink = new DiskDownloadDestination(path.join(cwd, "large.received"), async () => {
+        if (!checked) {
+          const rpcStarted = performance.now();
+          await connectedClient.ping({ timeoutMs: 2_000 });
+          rpcMilliseconds = performance.now() - rpcStarted;
+          const terminalStarted = performance.now();
+          connectedClient.sendTerminalInput(ownedTerminalId, {
+            type: "input",
+            data: `printf 'relay_download_%s\\n' '${nonce}'\r`,
+          });
+          await expect
+            .poll(
+              async () =>
+                (
+                  await connectedClient.captureTerminal(ownedTerminalId, { stripAnsi: true })
+                ).lines.join("\n"),
+              { timeout: 5_000 },
+            )
+            .toContain(receipt);
+          terminalMilliseconds = performance.now() - terminalStarted;
+          checked = true;
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 1));
+      });
+      await connectedClient.downloadFile({ cwd, path: "large.bin", sink });
+      await sink.commit();
+      expect((await stat(sink.path)).size).toBe(128 * 1024 * 1024);
+      expect(await fileSha256(sink.path)).toBe(await fileSha256(large));
+      expect(sink.peakPendingBytes).toBe(256 * 1024);
+      expect(checked).toBe(true);
+      expect(rpcMilliseconds).toBeLessThan(2_000);
+      expect(terminalMilliseconds).toBeLessThan(5_000);
+      await recordDownloadProof({
+        label: "relay-128MiB",
+        sourcePath: large,
+        destination: sink,
+        transport: "relay",
+        checks: {
+          securityMode: negotiatedSecurityModes.join(","),
+          terminalReceipt: receipt,
+          rpcMilliseconds,
+          terminalMilliseconds,
+          terminalDuringPendingWrite: checked,
+        },
+      });
+    } finally {
+      if (client && terminalId) await client.killTerminal(terminalId);
+      await client?.close();
+      await daemon.close();
+      await stopRelay();
+      await rm(cwd, { recursive: true, force: true });
+    }
+  }, 180_000);
+
   test.each([true, false])(
     "large messages cross the relay with unpaced upload admission preserved (supportsDrain=%s)",
     async (supportsDrain) => {
@@ -634,6 +1049,9 @@ async function waitForCapturedLog(
         const { serverId, daemonPublicKeyB64 } = decodeOfferFromFragmentUrl(offerUrl);
         client = new HostClient({
           clientId: "paced-relay-regression",
+          // Exercise the single >50 MiB server-to-client chunked relay response (>32 MiB frame limit)
+          // by opting out of v0.23.0's 512 KiB bounded timeline pages on this regression client.
+          capabilities: { bounded_timeline_pages: false },
           webSocketFactory: Object.assign((url: string) => new WebSocket(url), { supportsDrain }),
           url: buildRelayWebSocketUrl({
             endpoint: `127.0.0.1:${relayPort}`,
@@ -648,12 +1066,7 @@ async function waitForCapturedLog(
         const statuses: string[] = [];
         client.subscribeConnectionStatus((state) => statuses.push(state.status));
         for (const imageMiB of [30, 61]) {
-          const images = [
-            {
-              data: "A".repeat(4 * Math.ceil((imageMiB * 1024 * 1024) / 3)),
-              mimeType: "image/png",
-            },
-          ];
+          const images = relayImageBatch(imageMiB);
           const creation = client.createWorkspace({
             source: { kind: "directory", path: daemon.workDir },
             agent: {
@@ -663,9 +1076,17 @@ async function waitForCapturedLog(
               images,
             },
           });
-          if (supportsDrain)
-            await withTimeout(creation, 30000, "Chunked workspace creation did not settle");
-          else await expect(creation).rejects.toThrow(/too large.*32\.0 MiB/);
+          if (supportsDrain) {
+            const result = await withTimeout(
+              creation,
+              30000,
+              "Chunked workspace creation did not settle",
+            );
+            expect(result.error).toBeNull();
+            expect(result.agent?.id).toEqual(expect.any(String));
+          } else {
+            await expect(creation).rejects.toThrow(/too large.*32\.0 MiB/);
+          }
         }
         expect((await client.fetchAgents()).entries).toHaveLength(supportsDrain ? 2 : 0);
         await expect(
@@ -682,7 +1103,7 @@ async function waitForCapturedLog(
         expect((await client.fetchAgents()).entries).toHaveLength(supportsDrain ? 2 : 0);
         const agent = await client.createAgent({ provider: "claude", cwd: daemon.workDir });
         const attachment = client.sendMessage(agent.id, "Describe these screens.", {
-          images: [{ data: "A".repeat(40 * 1024 * 1024), mimeType: "image/png" }],
+          images: relayImageBatch(30),
         });
         if (supportsDrain) await attachment;
         else await expect(attachment).rejects.toThrow(/too large.*32\.0 MiB/);
@@ -827,11 +1248,79 @@ async function waitForCapturedLog(
     }
   }, 120000);
 
+  test("oversized attachments fail without disconnecting or resubmitting without binary chunk capability", async () => {
+    await startRelay({ useLocalRelay: true });
+    const daemon = await createTestPaseoDaemon({
+      relayEnabled: true,
+      relayEndpoint: `127.0.0.1:${relayPort}`,
+      relayUseTls: false,
+      relayPublicUseTls: false,
+    });
+    let client: DaemonClient | null = null;
+    try {
+      const offerUrl = await getPairingOfferUrl({
+        paseoHome: daemon.paseoHome,
+        relayEnabled: true,
+        relayEndpoint: daemon.config.relayEndpoint,
+      });
+      const { serverId, daemonPublicKeyB64 } = decodeOfferFromFragmentUrl(offerUrl);
+      client = new DaemonClient({
+        capabilities: { binary_chunking_v1: false },
+        url: buildRelayWebSocketUrl({
+          endpoint: `127.0.0.1:${relayPort}`,
+          useTls: false,
+          serverId,
+          role: "client",
+        }),
+        e2ee: { enabled: true, daemonPublicKeyB64 },
+        reconnect: { baseDelayMs: 100, maxDelayMs: 100 },
+      });
+      await client.connect();
+      const statuses: string[] = [];
+      client.subscribeConnectionStatus((state) => statuses.push(state.status));
+      for (const imageMiB of [30, 61]) {
+        // Attachments are base64 in the JSON, then E2EE base64 expands the frame again.
+        const images = [
+          { data: "A".repeat(4 * Math.ceil((imageMiB * 1024 * 1024) / 3)), mimeType: "image/png" },
+        ];
+        await expect(
+          withTimeout(
+            client.createWorkspace({
+              source: { kind: "directory", path: daemon.workDir },
+              agent: {
+                provider: "claude",
+                cwd: daemon.workDir,
+                initialPrompt: "Describe these screens.",
+                images,
+              },
+            }),
+            10000,
+            "Workspace creation did not settle",
+          ),
+        ).rejects.toThrow(/too large.*32\.0 MiB/);
+        expect((await client.fetchAgents()).entries).toEqual([]);
+      }
+      const agent = await client.createAgent({ provider: "claude", cwd: daemon.workDir });
+      await expect(
+        client.sendMessage(agent.id, "Describe these screens.", {
+          images: [{ data: "A".repeat(40 * 1024 * 1024), mimeType: "image/png" }],
+        }),
+      ).rejects.toThrow(/too large.*32\.0 MiB/);
+      await client.sendMessage(agent.id, "A small follow-up still works.");
+      expect((await client.fetchAgents()).entries).toHaveLength(1);
+      expect(statuses).toEqual(["connected"]);
+    } finally {
+      await client?.close();
+      await daemon.close();
+      await stopRelay();
+    }
+  }, 60000);
+
   test("daemon connects to relay and client ping/pong works through relay when protected security is opted out", async () => {
     process.env.PASEO_PRIMARY_LAN_IP = "192.168.1.12";
 
     const { logger, lines } = createCapturingLogger();
-    await startRelay();
+    await startRelay({ useLocalRelay: true });
 
     const daemon = await createTestPaseoDaemon({
       listen: "127.0.0.1",
@@ -983,7 +1472,7 @@ async function waitForCapturedLog(
     process.env.PASEO_PRIMARY_LAN_IP = "192.168.1.12";
 
     const { logger, lines } = createCapturingLogger();
-    await startRelay();
+    await startRelay({ useLocalRelay: true });
 
     const daemon = await createTestPaseoDaemon({
       listen: "127.0.0.1",
@@ -1058,7 +1547,7 @@ async function waitForCapturedLog(
     process.env.PASEO_PRIMARY_LAN_IP = "192.168.1.12";
 
     const { logger, lines } = createCapturingLogger();
-    await startRelay();
+    await startRelay({ useLocalRelay: true });
 
     const daemon = await createTestPaseoDaemon({
       listen: "127.0.0.1",
@@ -1283,7 +1772,7 @@ async function waitForCapturedLog(
     process.env.PASEO_PRIMARY_LAN_IP = "192.168.1.12";
 
     const { logger, lines } = createCapturingLogger();
-    await startRelay();
+    await startRelay({ useLocalRelay: true });
 
     const daemon = await createTestPaseoDaemon({
       listen: "127.0.0.1",
@@ -1431,7 +1920,7 @@ async function waitForCapturedLog(
     process.env.PASEO_PRIMARY_LAN_IP = "192.168.1.12";
 
     const { logger, lines } = createCapturingLogger();
-    await startRelay();
+    await startRelay({ useLocalRelay: true });
 
     const daemon = await createTestPaseoDaemon({
       listen: "127.0.0.1",
@@ -1573,6 +2062,8 @@ async function waitForCapturedLog(
     process.env.PASEO_PRIMARY_LAN_IP = "192.168.1.12";
 
     const { logger, lines } = createCapturingLogger();
+    const password = randomBytes(24).toString("base64url");
+    const negotiatedSecurityModes: RelaySecurityMode[] = [];
     let daemon: Awaited<ReturnType<typeof createTestPaseoDaemon>> | null = null;
     let workspaceDir: string | null = null;
     const fileName = "rapport données.bin";
@@ -1586,6 +2077,7 @@ async function waitForCapturedLog(
         logger,
         relayEnabled: true,
         relayEndpoint: `127.0.0.1:${relayPort}`,
+        auth: { password: hashSync(password, 4) },
       });
       workspaceDir = await mkdtemp(path.join(os.tmpdir(), "paseo-relay-download-"));
       await writeFile(path.join(workspaceDir, fileName), source);
@@ -1607,10 +2099,17 @@ async function waitForCapturedLog(
         }),
         clientType: "cli",
         connectTimeoutMs: 30_000,
-        e2ee: { enabled: true, daemonPublicKeyB64 },
+        password,
+        e2ee: {
+          enabled: true,
+          daemonPublicKeyB64,
+          minimumMode: "protected",
+          onSecurityMode: (mode) => negotiatedSecurityModes.push(mode),
+        },
         reconnect: { enabled: false },
       });
       await client.connect();
+      expect(negotiatedSecurityModes).toEqual(["protected"]);
 
       const result = await client.readFile(workspaceDir, fileName, undefined, undefined, 0);
 
@@ -1700,6 +2199,7 @@ async function openConnectedHostTerminal(origin: HostClient, serverId: string, t
 }
 
 async function relayWire(relayPort: number) {
+  let blackhole = false;
   const sockets = new Set<net.Socket>();
   let connections = 0;
   let active = 0;
@@ -1726,6 +2226,10 @@ async function relayWire(relayPort: number) {
     });
     source.pipe(target);
     target.pipe(source);
+    if (blackhole) {
+      source.pause();
+      target.pause();
+    }
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -1735,6 +2239,13 @@ async function relayWire(relayPort: number) {
     port: address.port,
     connections: () => connections,
     active: () => active,
+    setBlackhole(value: boolean) {
+      blackhole = value;
+      for (const socket of sockets) {
+        if (value) socket.pause();
+        else socket.resume();
+      }
+    },
     close: async () => {
       for (const socket of sockets) socket.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -22,7 +22,8 @@ import {
 } from "../agent/agent-subscriptions/index.js";
 import { openDaemonDatabase } from "../database/index.js";
 import { existsSync } from "node:fs";
-import type { HostDirectory } from "@getpaseo/protocol/hosts";
+import { HostDirectorySchema, type HostDirectory } from "@getpaseo/protocol/hosts";
+import { parentAddressLabels } from "@getpaseo/protocol/agent-labels";
 import { createServer as createTcpServer, type AddressInfo } from "node:net";
 import {
   decodeNetworkTunnelFrame,
@@ -661,7 +662,7 @@ test("identity discovery failures remain inspectable and changing a pinned desti
   await expect
     .poll(async () => (await paseo.hosts.list()).hosts[0]!.error?.code, { timeout: 15000 })
     .toBe("self_host");
-  expect((await paseo.hosts.list()).hosts[0]!.serverId).toBe(a.daemon.getServerId());
+  expect((await paseo.hosts.list()).hosts[0]!.serverId).toBeNull();
   await paseo.hosts.remove(self.registrationId);
   const original = await paseo.hosts.add({ connection: `127.0.0.1:${b.port}` });
   const bId = (await online(paseo)).hosts[0]!.serverId;
@@ -669,7 +670,8 @@ test("identity discovery failures remain inspectable and changing a pinned desti
   await expect
     .poll(async () => (await paseo.hosts.list()).hosts[1]!.error?.code, { timeout: 15000 })
     .toBe("duplicate_host");
-  expect((await paseo.hosts.list()).hosts[1]!.serverId).toBe(bId);
+  expect((await paseo.hosts.list()).hosts[1]!.serverId).toBeNull();
+  expect((await paseo.hosts.list()).hosts[0]).toMatchObject({ serverId: bId, status: "online" });
   await paseo.hosts.remove(duplicate.registrationId);
   await paseo.hosts.update(original.registrationId, { connection: `127.0.0.1:${c.port}` });
   await expect
@@ -785,6 +787,11 @@ async function getBuiltCliEntrypoint(): Promise<string> {
   builtCliEntrypointPromise ??= (async () => {
     const outDir = await createTempDir("paseo-hosts-cli-", { cleanup: "manual" });
     builtCliDir = outDir;
+    // The bundled CLI resolves its version from the installed package manifest.
+    await writeFile(
+      join(outDir, "package.json"),
+      await readFile(new URL("../../../../cli/package.json", import.meta.url)),
+    );
     const { entrypoint } = await buildCli({
       outDir,
       conditions: ["source"],
@@ -958,9 +965,8 @@ test("old capabilities fail before execution and authentication errors recover t
   await expect
     .poll(async () => (await paseo.hosts.list()).hosts[0]!.error?.code, { timeout: 15000 })
     .toBe("unsupported_capability");
-  await expect(paseo.hosts.client("srv_old")).rejects.toMatchObject({
-    code: "unsupported_capability",
-  });
+  expect((await paseo.hosts.list()).hosts[0]!.serverId).toBeNull();
+  await expect(paseo.hosts.client("srv_old")).rejects.toMatchObject({ code: "host_unknown" });
   expect(operations).toEqual([]);
   await paseo.hosts.remove(registration.registrationId);
   const b = await createTestPaseoDaemon({ auth: { password: hashSync("right-password", 4) } });
@@ -1087,9 +1093,8 @@ test("a destination updated past unsupported_capability keeps its guidance while
   await expect
     .poll(async () => (await paseo.hosts.list()).hosts[0], { timeout: 15000 })
     .toMatchObject({ status: "connecting", error: { code: "unsupported_capability" } });
-  await expect(paseo.hosts.client("srv_updated")).rejects.toMatchObject({
-    code: "unsupported_capability",
-  });
+  expect((await paseo.hosts.list()).hosts[0]!.serverId).toBeNull();
+  await expect(paseo.hosts.client("srv_updated")).rejects.toMatchObject({ code: "host_unknown" });
   destination.update();
   expect((await online(paseo)).hosts[0]).toMatchObject({
     registrationId: host.registrationId,
@@ -1369,7 +1374,13 @@ test("source-key registration remains idempotent at directory capacity", async (
 });
 
 /** Real WebSocket proxy records the A–B physical wire without replacing either daemon. */
-async function hostWire(b: TestPaseoDaemon, options: { legacyFlowControl?: boolean } = {}) {
+async function hostWire(
+  b: TestPaseoDaemon,
+  options: {
+    legacyFlowControl?: boolean;
+    onServerFrame?: (text: string) => "disconnect" | undefined;
+  } = {},
+) {
   const http = createServer();
   const wss = new WebSocketServer({ server: http });
   const frames: { binary: boolean; bytes: Buffer; direction: "toB" | "fromB" }[] = [];
@@ -1400,6 +1411,11 @@ async function hostWire(b: TestPaseoDaemon, options: { legacyFlowControl?: boole
     upstream.on("message", (data, binary) => {
       const bytes = Buffer.from(data as Buffer);
       frames.push({ binary, bytes, direction: "fromB" });
+      if (!binary && options.onServerFrame?.(bytes.toString()) === "disconnect") {
+        downstream.terminate();
+        upstream.close();
+        return;
+      }
       if (downstream.readyState === 1) downstream.send(bytes, { binary });
     });
     upstream.on("error", () => downstream.close());
@@ -3517,3 +3533,734 @@ test(
     expect(parentPrompts).toHaveLength(1);
   },
 );
+
+async function createArchiveTarget(
+  host: TestPaseoDaemon,
+  connection: Awaited<ReturnType<typeof api>>,
+  agentId = crypto.randomUUID(),
+  labels?: Record<string, string>,
+) {
+  const workspace = await connection.paseo.workspaces.create({
+    source: { kind: "directory", path: host.workDir },
+  });
+  return connection.client.createAgent({
+    agentId,
+    provider: "claude",
+    model: "claude-test",
+    cwd: host.workDir,
+    workspaceId: workspace.id,
+    title: "Archive target",
+    labels,
+  });
+}
+
+async function archiveMcp(host: TestPaseoDaemon, callerAgentId?: string) {
+  const mcp = new Client({ name: "archive-routing", version: "1" });
+  cleanup.push(() => mcp.close());
+  await mcp.connect(mcpTransport(host, callerAgentId));
+  return mcp;
+}
+
+test("MCP archive selects the remote host when both hosts have the same agent ID", async () => {
+  const a = await daemon();
+  const b = await daemon();
+  const local = await api(a);
+  const remote = await api(b);
+  await local.paseo.hosts.add({ connection: `127.0.0.1:${b.port}` });
+  const serverId = (await online(local.paseo)).hosts[0]!.serverId!;
+  const target = await createArchiveTarget(b, remote);
+  await createArchiveTarget(a, local, target.id);
+  const mcp = await archiveMcp(a);
+
+  const response = await mcp.callTool({
+    name: "archive_agent",
+    arguments: { serverId, agentId: target.id },
+  });
+  expect(response.isError).not.toBe(true);
+  expect((await local.client.fetchAgent(target.id))?.agent.archivedAt).toBeNull();
+  const archivedAt = (await remote.client.fetchAgent(target.id))?.agent.archivedAt;
+  expect(archivedAt).toEqual(expect.any(String));
+  expect(response.structuredContent).toEqual({
+    success: true,
+    serverId,
+    agentId: target.id,
+    archivedAt,
+  });
+});
+
+test.each(["omitted", "self", "remote"])(
+  "MCP archive preserves idle, stored and repeated archive semantics with %s selection",
+  async (selection) => {
+    const a = await daemon();
+    const b = await daemon();
+    const local = await api(a);
+    const remote = await api(b);
+    await local.paseo.hosts.add({ connection: `127.0.0.1:${b.port}` });
+    const directory = await online(local.paseo);
+    const destination = selection === "remote" ? remote : local;
+    const host = selection === "remote" ? b : a;
+    const serverId =
+      selection === "remote" ? directory.hosts[0]!.serverId! : directory.self.serverId;
+    const selector = selection === "omitted" ? {} : { serverId };
+    const mcp = await archiveMcp(a);
+    const tools = await mcp.listTools();
+    expect(
+      tools.tools.find((tool) => tool.name === "archive_agent")?.inputSchema.properties,
+    ).toHaveProperty("serverId");
+
+    for (const storedOnly of [false, true]) {
+      const target = await createArchiveTarget(host, destination);
+      if (storedOnly) await host.daemon.agentManager.closeAgent(target.id);
+      const response = await mcp.callTool({
+        name: "archive_agent",
+        arguments: { ...selector, agentId: target.id },
+      });
+      expect(response.isError).not.toBe(true);
+      const archivedAt = (await destination.client.fetchAgent(target.id))?.agent.archivedAt;
+      expect(archivedAt).toEqual(expect.any(String));
+      expect(response.structuredContent).toEqual({
+        success: true,
+        serverId,
+        agentId: target.id,
+        archivedAt,
+      });
+      const repeated = await mcp.callTool({
+        name: "archive_agent",
+        arguments: { ...selector, agentId: target.id },
+      });
+      expect(repeated.isError).not.toBe(true);
+      expect(repeated.structuredContent).toEqual(response.structuredContent);
+      const active = await destination.client.fetchAgents({});
+      expect(active.entries.map((entry) => entry.agent.id)).not.toContain(target.id);
+      const all = await destination.client.fetchAgents({
+        filter: { includeArchived: true },
+      });
+      expect(all.entries.map((entry) => entry.agent.id)).toContain(target.id);
+    }
+  },
+);
+
+test("MCP archive never falls back locally for unknown, missing, disabled or offline destinations", async () => {
+  const a = await daemon();
+  const b = await daemon();
+  const local = await api(a);
+  const remote = await api(b);
+  const target = await createArchiveTarget(a, local);
+  const saved = await local.paseo.hosts.add({
+    connection: `127.0.0.1:${b.port}`,
+  });
+  const serverId = (await online(local.paseo)).hosts[0]!.serverId!;
+  const mcp = await archiveMcp(a);
+  const archive = (destination: string) =>
+    mcp.callTool({
+      name: "archive_agent",
+      arguments: { serverId: destination, agentId: target.id },
+    });
+  const unknown = await archive("srv_no_such_host");
+  expect(unknown.isError).toBe(true);
+  expect(unknown.structuredContent).toMatchObject({
+    code: "host_unknown",
+    serverId: "srv_no_such_host",
+    agentId: target.id,
+  });
+  const missing = await archive(serverId);
+  expect(missing.isError).toBe(true);
+  expect(missing.structuredContent).toMatchObject({
+    serverId,
+    agentId: target.id,
+    code: "handler_error",
+    error: expect.stringContaining(`Unknown agent '${target.id}'`),
+  });
+  expect((await local.client.fetchAgent(target.id))?.agent.archivedAt).toBeNull();
+  await createArchiveTarget(b, remote, target.id);
+  await local.paseo.hosts.update(saved.registrationId, { enabled: false });
+  expect((await archive(serverId)).structuredContent).toMatchObject({
+    code: "host_disabled",
+  });
+  expect((await remote.client.fetchAgent(target.id))?.agent.archivedAt).toBeNull();
+  await local.paseo.hosts.update(saved.registrationId, { enabled: true });
+  await online(local.paseo);
+  await b.daemon.stop();
+  await expect
+    .poll(async () => (await local.paseo.hosts.list()).hosts[0]!.status, { timeout: 10000 })
+    .not.toBe("online");
+  const offline = await archive(serverId);
+  expect(offline.isError).toBe(true);
+  expect(offline.structuredContent).toMatchObject({
+    serverId,
+    agentId: target.id,
+  });
+  expect((await local.client.fetchAgent(target.id))?.agent.archivedAt).toBeNull();
+});
+
+test("routed archive retains destination permission rejection without changing the target", async () => {
+  const a = await daemon();
+  const b = await daemon();
+  const local = await api(a);
+  const remote = await api(b);
+  const target = await createArchiveTarget(b, remote);
+  await local.paseo.hosts.add({ connection: `127.0.0.1:${b.port}` });
+  const serverId = (await online(local.paseo)).hosts[0]!.serverId!;
+  const viewer = createHostClient(`127.0.0.1:${a.port}`, {
+    clientId: crypto.randomUUID(),
+    sessionPermissions: ["daemon.read", "workspace.read"],
+    reconnect: { enabled: false },
+  });
+  cleanup.push(() => viewer.close());
+  await viewer.connect();
+  const viewerApi = createPaseoApi(viewer);
+  cleanup.push(() => viewerApi.dispose());
+  const destination = await viewerApi.hosts.client(serverId);
+  cleanup.push(() => destination.dispose());
+  await expect(destination.agents.ref(target.id).archive()).rejects.toMatchObject({
+    code: "access_denied",
+  });
+  expect((await remote.client.fetchAgent(target.id))?.agent.archivedAt).toBeNull();
+});
+
+test("MCP archive reports a lost receipt as unknown and never replays the applied mutation", async () => {
+  const a = await daemon();
+  const b = await daemon();
+  const local = await api(a);
+  const remote = await api(b);
+  const target = await createArchiveTarget(b, remote);
+  await createArchiveTarget(a, local, target.id);
+  const wire = await hostWire(b, {
+    onServerFrame: (text) => (text.includes("agent_archived") ? "disconnect" : undefined),
+  });
+  await local.paseo.hosts.add({ connection: wire.connection });
+  const serverId = (await online(local.paseo)).hosts[0]!.serverId!;
+  const mcp = await archiveMcp(a);
+  const response = await mcp.callTool({
+    name: "archive_agent",
+    arguments: { serverId, agentId: target.id },
+  });
+  expect(response.isError).toBe(true);
+  expect(response.structuredContent).toMatchObject({
+    serverId,
+    agentId: target.id,
+    outcome: "unknown",
+  });
+  expect(JSON.stringify(response)).toContain("get_agent_status");
+  const archivedAt = (await remote.client.fetchAgent(target.id))?.agent.archivedAt;
+  expect(archivedAt).toEqual(expect.any(String));
+  await online(local.paseo);
+  const inspected = await mcp.callTool({
+    name: "get_agent_status",
+    arguments: { serverId, agentId: target.id },
+  });
+  expect(inspected.isError).not.toBe(true);
+  expect(inspected.structuredContent).toMatchObject({
+    serverId,
+    snapshot: { archivedAt },
+  });
+  expect((await local.client.fetchAgent(target.id))?.agent.archivedAt).toBeNull();
+  expect(
+    wire.frames.filter(
+      (frame) =>
+        frame.direction === "toB" && frame.bytes.toString().includes("archive_agent_request"),
+    ),
+  ).toHaveLength(1);
+});
+
+test("MCP archive applies the destination child archive and detach rules", async () => {
+  const a = await daemon();
+  const b = await daemon();
+  const local = await api(a);
+  const remote = await api(b);
+  await local.paseo.hosts.add({ connection: `127.0.0.1:${b.port}` });
+  const serverId = (await online(local.paseo)).hosts[0]!.serverId!;
+  const parent = await createArchiveTarget(b, remote);
+  const child = await remote.client.createAgent({
+    provider: "claude",
+    model: "claude-test",
+    cwd: b.workDir,
+    workspaceId: parent.workspaceId,
+    labels: { "paseo.parent-agent-id": parent.id },
+  });
+  const openChild = await remote.client.createAgent({
+    provider: "claude",
+    model: "claude-test",
+    cwd: b.workDir,
+    workspaceId: parent.workspaceId,
+    labels: {
+      "paseo.parent-agent-id": parent.id,
+      "paseo.open-agent-tab.fixture": "true",
+    },
+  });
+  const otherWorkspace = await remote.paseo.workspaces.create({
+    source: { kind: "directory", path: b.paseoHome },
+  });
+  const crossWorkspaceChild = await remote.client.createAgent({
+    provider: "claude",
+    model: "claude-test",
+    cwd: b.paseoHome,
+    workspaceId: otherWorkspace.id,
+    labels: { "paseo.parent-agent-id": parent.id },
+  });
+  const mcp = await archiveMcp(a);
+  const response = await mcp.callTool({
+    name: "archive_agent",
+    arguments: { serverId, agentId: parent.id },
+  });
+  expect(response.isError).not.toBe(true);
+  expect((await remote.client.fetchAgent(child.id))?.agent.archivedAt).toEqual(expect.any(String));
+  for (const surviving of [openChild, crossWorkspaceChild]) {
+    const snapshot = (await remote.client.fetchAgent(surviving.id))!.agent;
+    expect(snapshot.archivedAt).toBeNull();
+    expect(snapshot.labels).not.toHaveProperty("paseo.parent-agent-id");
+  }
+});
+
+test("MCP archive stops a remote child waiting for permission without closing its parent", async () => {
+  const a = await daemon();
+  const b = await daemon();
+  const local = await api(a);
+  const remote = await api(b);
+  const parent = await createArchiveTarget(a, local);
+  const child = await createArchiveTarget(
+    b,
+    remote,
+    undefined,
+    parentAddressLabels({
+      agentId: parent.id,
+      serverId: a.daemon.getServerId(),
+    }),
+  );
+  await local.paseo.hosts.add({ connection: `127.0.0.1:${b.port}` });
+  const serverId = (await online(local.paseo)).hosts[0]!.serverId!;
+  const mcp = await archiveMcp(a, parent.id);
+  const sent = await mcp.callTool({
+    name: "send_agent_prompt",
+    arguments: {
+      serverId,
+      agentId: child.id,
+      prompt: "Run rm -f permission.txt",
+      sessionMode: "default",
+    },
+  });
+  expect(sent.isError).not.toBe(true);
+  await expect
+    .poll(async () => (await remote.client.fetchAgent(child.id))?.agent.pendingPermissions, {
+      timeout: 10000,
+    })
+    .toHaveLength(1);
+  const archived = await mcp.callTool({
+    name: "archive_agent",
+    arguments: { serverId, agentId: child.id },
+  });
+  expect(archived.isError).not.toBe(true);
+  expect((await remote.client.fetchAgent(child.id))?.agent).toMatchObject({
+    status: "closed",
+    archivedAt: expect.any(String),
+  });
+  const parentState = (await local.client.fetchAgent(parent.id))!.agent;
+  expect(parentState.archivedAt).toBeNull();
+  expect(parentState.status).not.toBe("closed");
+});
+
+test("MCP and SDK observe direct host loss and fresh admission without timestamp polling", async () => {
+  const root = await createTempDir("paseo-availability-", { cleanup: "manual" });
+  cleanup.push(() => removeTempDir(root));
+  const workDir = join(root, "work");
+  await mkdir(workDir);
+  const b = await daemon({ paseoHomeRoot: root, workDir, cleanup: false });
+  const a = await daemon();
+  const { paseo } = await api(a);
+  const workspace = await paseo.workspaces.create({
+    source: { kind: "directory", path: a.workDir },
+  });
+  const parent = await workspace.agents.create({
+    config: { provider: "claude/claude-test" },
+    title: "Availability observer",
+  });
+  const mcp = new Client({ name: "host-availability", version: "1" });
+  cleanup.push(() => mcp.close());
+  await mcp.connect(mcpTransport(a, parent.id));
+  const observation = paseo.hosts.observe();
+  cleanup.push(() => observation.release());
+  await observation.ready;
+  const statuses: string[] = [];
+  observation.subscribe({
+    snapshot: (directory) => {
+      statuses.push(...directory.hosts.map((host) => host.status));
+    },
+    update: (message) => {
+      if (message.type === "hosts.changed")
+        statuses.push(...message.payload.directory.hosts.map((host) => host.status));
+    },
+  });
+  await paseo.hosts.add({ connection: `127.0.0.1:${b.port}` });
+  const initial = (await online(paseo)).hosts[0]!;
+  expect(initial.lastOnlineAt).toEqual(expect.any(String));
+  const readMcp = async () => {
+    const response = await mcp.callTool({ name: "list_hosts", arguments: {} });
+    expect(response.isError).not.toBe(true);
+    return HostDirectorySchema.parse(response.structuredContent);
+  };
+  expect((await readMcp()).hosts[0]).toEqual(initial);
+  await b.close();
+  await expect
+    .poll(async () => (await readMcp()).hosts[0]!.status, { timeout: 10000 })
+    .toBe("offline");
+  expect((await paseo.hosts.list()).hosts[0]!.lastOnlineAt).toBe(initial.lastOnlineAt);
+  await expect.poll(() => statuses, { timeout: 10000 }).toContain("offline");
+  await daemon({
+    paseoHomeRoot: root,
+    workDir: b.workDir,
+    cleanup: false,
+    listenPort: b.port,
+  });
+  const reconnected = (await online(paseo)).hosts[0]!;
+  expect(reconnected.serverId).toBe(initial.serverId);
+  expect(Date.parse(reconnected.lastOnlineAt!)).toBeGreaterThan(Date.parse(initial.lastOnlineAt!));
+  expect((await readMcp()).hosts[0]).toEqual(reconnected);
+  await paseo.hosts.update(initial.registrationId, { enabled: false });
+  expect((await readMcp()).hosts[0]).toMatchObject({
+    status: "disabled",
+    lastOnlineAt: reconnected.lastOnlineAt,
+    error: null,
+  });
+  await paseo.hosts.remove(initial.registrationId);
+  expect((await readMcp()).hosts).toEqual([]);
+}, 30000);
+
+test.each(["omitted", "self", "remote"] as const)(
+  "MCP pure unarchive restores the selected agent and notifies clients with %s selection",
+  async (selection) => {
+    const a = await daemon();
+    const b = await daemon();
+    const local = await api(a);
+    const remote = await api(b);
+    await local.paseo.hosts.add({ connection: `127.0.0.1:${b.port}` });
+    const directory = await online(local.paseo);
+    const destination = selection === "remote" ? remote : local;
+    const host = selection === "remote" ? b : a;
+    const serverId =
+      selection === "remote" ? directory.hosts[0]!.serverId! : directory.self.serverId;
+    const selector = selection === "omitted" ? {} : { serverId };
+    const target = await createArchiveTarget(host, destination);
+    const child = await destination.client.createAgent({
+      provider: "claude",
+      model: "claude-test",
+      cwd: host.workDir,
+      workspaceId: target.workspaceId,
+      labels: { "paseo.parent-agent-id": target.id },
+    });
+    await destination.client.archiveAgent(target.id);
+    const before = await host.daemon.agentStorage.get(target.id);
+    const childBefore = await host.daemon.agentStorage.get(child.id);
+    const observed = destination.client.observeAgents({ filter: { includeArchived: false } });
+    cleanup.push(() => observed.release());
+    expect((await observed.ready).entries.map((entry) => entry.agent.id)).not.toContain(target.id);
+    const updates: unknown[] = [];
+    observed.subscribe({
+      snapshot() {},
+      update(message) {
+        if (message.type === "agent_update") updates.push(message.payload);
+      },
+    });
+    const mcp = await archiveMcp(a);
+    const response = await mcp.callTool({
+      name: "unarchive_agent",
+      arguments: {
+        ...selector,
+        agentId: selection === "remote" ? target.id : target.id.slice(0, 7),
+      },
+    });
+    expect(response.isError).not.toBe(true);
+    expect(response.structuredContent).toEqual({
+      success: true,
+      serverId,
+      agentId: target.id,
+      archivedAt: null,
+      changed: true,
+    });
+    expect(await host.daemon.agentStorage.get(target.id)).toEqual({ ...before, archivedAt: null });
+    expect(await host.daemon.agentStorage.get(child.id)).toEqual(childBefore);
+    expect(host.daemon.agentManager.getAgent(target.id)).toBeNull();
+    await expect
+      .poll(() => updates, { timeout: 10000 })
+      .toContainEqual(
+        expect.objectContaining({
+          kind: "upsert",
+          agent: expect.objectContaining({ id: target.id, archivedAt: null }),
+        }),
+      );
+    const repeated = await mcp.callTool({
+      name: "unarchive_agent",
+      arguments: { ...selector, agentId: target.id },
+    });
+    expect(repeated.structuredContent).toEqual({
+      success: true,
+      serverId,
+      agentId: target.id,
+      archivedAt: null,
+      changed: false,
+    });
+    expect(
+      (await destination.client.fetchAgents({})).entries.map((entry) => entry.agent.id),
+    ).toContain(target.id);
+  },
+);
+
+test("MCP pure unarchive isolates same-ID hosts and never falls back on route failure", async () => {
+  const a = await daemon();
+  const b = await daemon();
+  const local = await api(a);
+  const remote = await api(b);
+  const target = await createArchiveTarget(b, remote);
+  await createArchiveTarget(a, local, target.id);
+  await local.client.archiveAgent(target.id);
+  await remote.client.archiveAgent(target.id);
+  const localBefore = await a.daemon.agentStorage.get(target.id);
+  const registration = await local.paseo.hosts.add({ connection: `127.0.0.1:${b.port}` });
+  const serverId = (await online(local.paseo)).hosts[0]!.serverId!;
+  const mcp = await archiveMcp(a);
+  const restore = (destination: string, agentId = target.id) =>
+    mcp.callTool({ name: "unarchive_agent", arguments: { serverId: destination, agentId } });
+  expect((await restore("srv_missing")).structuredContent).toMatchObject({
+    serverId: "srv_missing",
+    agentId: target.id,
+    code: "host_unknown",
+  });
+  expect((await restore(serverId, crypto.randomUUID())).isError).toBe(true);
+  await local.paseo.hosts.update(registration.registrationId, { enabled: false });
+  expect((await restore(serverId)).structuredContent).toMatchObject({
+    code: "host_disabled",
+    agentId: target.id,
+  });
+  expect(await a.daemon.agentStorage.get(target.id)).toEqual(localBefore);
+  await local.paseo.hosts.update(registration.registrationId, { enabled: true });
+  await online(local.paseo);
+  expect((await restore(serverId)).structuredContent).toEqual({
+    success: true,
+    serverId,
+    agentId: target.id,
+    archivedAt: null,
+    changed: true,
+  });
+  expect(await a.daemon.agentStorage.get(target.id)).toEqual(localBefore);
+  await b.daemon.stop();
+  await expect
+    .poll(async () => (await local.paseo.hosts.list()).hosts[0]!.status, { timeout: 10000 })
+    .not.toBe("online");
+  expect((await restore(serverId)).isError).toBe(true);
+  expect(await a.daemon.agentStorage.get(target.id)).toEqual(localBefore);
+});
+
+test("routed pure unarchive preserves destination permission denial", async () => {
+  const a = await daemon();
+  const b = await daemon();
+  const local = await api(a);
+  const remote = await api(b);
+  const target = await createArchiveTarget(b, remote);
+  await remote.client.archiveAgent(target.id);
+  const before = await b.daemon.agentStorage.get(target.id);
+  await local.paseo.hosts.add({ connection: `127.0.0.1:${b.port}` });
+  const serverId = (await online(local.paseo)).hosts[0]!.serverId!;
+  const viewer = createHostClient(`127.0.0.1:${a.port}`, {
+    clientId: crypto.randomUUID(),
+    sessionPermissions: ["daemon.read", "workspace.read"],
+    reconnect: { enabled: false },
+  });
+  cleanup.push(() => viewer.close());
+  await viewer.connect();
+  const viewerApi = createPaseoApi(viewer);
+  cleanup.push(() => viewerApi.dispose());
+  const destination = await viewerApi.hosts.client(serverId);
+  cleanup.push(() => destination.dispose());
+  await expect(destination.agents.ref(target.id).unarchive()).rejects.toMatchObject({
+    code: "access_denied",
+  });
+  expect(await b.daemon.agentStorage.get(target.id)).toEqual(before);
+});
+
+test("MCP pure unarchive reports a dropped response as unknown without replay", async () => {
+  const a = await daemon();
+  const b = await daemon();
+  const local = await api(a);
+  const remote = await api(b);
+  const target = await createArchiveTarget(b, remote);
+  await createArchiveTarget(a, local, target.id);
+  await local.client.archiveAgent(target.id);
+  await remote.client.archiveAgent(target.id);
+  const wire = await hostWire(b, {
+    onServerFrame: (text) => (text.includes("agent.unarchive.response") ? "disconnect" : undefined),
+  });
+  await local.paseo.hosts.add({ connection: wire.connection });
+  const serverId = (await online(local.paseo)).hosts[0]!.serverId!;
+  const mcp = await archiveMcp(a);
+  const response = await mcp.callTool({
+    name: "unarchive_agent",
+    arguments: { serverId, agentId: target.id },
+  });
+  expect(response.isError).toBe(true);
+  expect(response.structuredContent).toMatchObject({
+    serverId,
+    agentId: target.id,
+    outcome: "unknown",
+  });
+  expect(JSON.stringify(response)).toContain("get_agent_status");
+  expect((await remote.client.fetchAgent(target.id))?.agent.archivedAt).toBeNull();
+  await online(local.paseo);
+  const reconciled = await mcp.callTool({
+    name: "get_agent_status",
+    arguments: { serverId, agentId: target.id },
+  });
+  expect(reconciled.structuredContent).toMatchObject({
+    serverId,
+    snapshot: { id: target.id, archivedAt: null },
+  });
+  expect((await local.client.fetchAgent(target.id))?.agent.archivedAt).toEqual(expect.any(String));
+  expect(
+    wire.frames.filter(
+      (frame) =>
+        frame.direction === "toB" && frame.bytes.toString().includes("agent.unarchive.request"),
+    ),
+  ).toHaveLength(1);
+});
+
+test("MCP pure unarchive is a no-op for a running remote agent", async () => {
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const a = await daemon();
+  const b = await daemon({
+    agentClients: createTestAgentClients({
+      onStartTurn: () => started.resolve(),
+      beforeTurnComplete: () => finish.promise,
+    }),
+  });
+  const local = await api(a);
+  const remote = await api(b);
+  const target = await createArchiveTarget(b, remote);
+  await local.paseo.hosts.add({ connection: `127.0.0.1:${b.port}` });
+  const serverId = (await online(local.paseo)).hosts[0]!.serverId!;
+  const mcp = await archiveMcp(a);
+  try {
+    await remote.client.sendMessage(target.id, "Existing work");
+    await started.promise;
+    await expect
+      .poll(async () => (await remote.client.fetchAgent(target.id))?.agent.status, {
+        timeout: 10000,
+      })
+      .toBe("running");
+    const before = (await remote.client.fetchAgent(target.id))!.agent;
+    const response = await mcp.callTool({
+      name: "unarchive_agent",
+      arguments: { serverId, agentId: target.id },
+    });
+    expect(response.structuredContent).toEqual({
+      success: true,
+      serverId,
+      agentId: target.id,
+      archivedAt: null,
+      changed: false,
+    });
+    expect((await remote.client.fetchAgent(target.id))!.agent).toMatchObject({
+      status: "running",
+      persistence: before.persistence,
+      activeTurn: before.activeTurn,
+    });
+  } finally {
+    finish.resolve();
+  }
+});
+
+test.each(["local", "remote"] as const)(
+  "pure unarchive preserves the workspace restore error on a %s host",
+  async (route) => {
+    const host = await daemon();
+    const origin = route === "remote" ? await daemon() : host;
+    const connection = await api(host);
+    const caller = route === "remote" ? await api(origin) : connection;
+    let serverId: string | undefined;
+    if (route === "remote") {
+      await caller.paseo.hosts.add({ connection: `127.0.0.1:${host.port}` });
+      serverId = (await online(caller.paseo)).hosts[0]!.serverId!;
+    }
+    const target = await createArchiveTarget(host, connection);
+    await connection.client.archiveAgent(target.id);
+    await connection.client.archiveWorkspace(target.workspaceId!);
+    const before = await host.daemon.agentStorage.get(target.id);
+    const mcp = await archiveMcp(origin);
+    const response = await mcp.callTool({
+      name: "unarchive_agent",
+      arguments: { agentId: target.id, ...(serverId ? { serverId } : {}) },
+    });
+    expect(response.isError).toBe(true);
+    expect(response.structuredContent).toMatchObject({
+      agentId: target.id,
+      code: "workspace_restore_required",
+      ...(serverId ? { serverId } : {}),
+    });
+    expect(JSON.stringify(response)).toContain("Restore workspace");
+    expect(JSON.stringify(response)).toContain(target.workspaceId);
+    expect(await host.daemon.agentStorage.get(target.id)).toEqual(before);
+    expect(
+      (await connection.client.fetchWorkspaces({})).entries.map((entry) => entry.id),
+    ).not.toContain(target.workspaceId);
+  },
+);
+
+test("MCP list_profiles isolates connected hosts and fails closed on unavailable destinations", async () => {
+  const a = await daemon();
+  const b = await daemon();
+  const local = await api(a);
+  const remote = await api(b);
+  const profile = { id: "shared", name: "Local", provider: "codex" };
+  const other = { ...profile, name: "Remote", options: { speed: "fast" } };
+  await local.client.patchDaemonConfig({ agentProfiles: [profile], usage: { enabled: false } });
+  await remote.client.patchDaemonConfig({ agentProfiles: [other], usage: { enabled: false } });
+  const saved = await local.paseo.hosts.add({ connection: `127.0.0.1:${b.port}` });
+  const directory = await online(local.paseo);
+  const serverId = directory.hosts[0]!.serverId!;
+  const mcp = await archiveMcp(a);
+  const list = (destination?: string) =>
+    mcp.callTool({ name: "list_profiles", arguments: { serverId: destination } });
+  for (const selector of [undefined, directory.self.serverId]) {
+    expect((await list(selector)).structuredContent).toMatchObject({
+      serverId: directory.self.serverId,
+      profiles: [profile],
+    });
+  }
+  const selected = await list(serverId);
+  expect(selected.isError, JSON.stringify(selected)).not.toBe(true);
+  expect(selected.structuredContent).toMatchObject({
+    serverId,
+    profiles: [{ ...other, featureValues: other.options }],
+  });
+  expect(selected.structuredContent).not.toHaveProperty("usage");
+  const reject = async (destination: string, code?: string) => {
+    const failed = await list(destination);
+    expect(failed.isError).toBe(true);
+    expect(failed.structuredContent).toMatchObject({
+      serverId: destination,
+      ...(code ? { code } : {}),
+    });
+    expect(failed.structuredContent).not.toHaveProperty("profiles");
+  };
+  const restricted = createHostClient(`127.0.0.1:${a.port}`, {
+    clientId: crypto.randomUUID(),
+    sessionPermissions: ["workspace.read"],
+    reconnect: { enabled: false },
+  });
+  cleanup.push(() => restricted.close());
+  await restricted.connect();
+  const viewer = createPaseoApi(restricted);
+  cleanup.push(() => viewer.dispose());
+  const destination = await viewer.hosts.client(serverId);
+  cleanup.push(() => destination.dispose());
+  await expect(destination.config.get()).rejects.toMatchObject({ code: "access_denied" });
+
+  await reject("srv_unknown", "host_unknown");
+  await local.paseo.hosts.update(saved.registrationId, { enabled: false });
+  await reject(serverId, "host_disabled");
+  await local.paseo.hosts.update(saved.registrationId, { enabled: true });
+  await online(local.paseo);
+  await b.daemon.stop();
+  await expect
+    .poll(async () => (await local.paseo.hosts.list()).hosts[0]!.status, { timeout: 10000 })
+    .not.toBe("online");
+  await reject(serverId);
+});

@@ -32,6 +32,7 @@ An actionable task label: requested operation + concrete target + strongest dist
 Preserve explicit identifiers such as PR or issue numbers, file paths, packages, components, commands, and quoted names when they distinguish the task.
 Aim for about 4 words, but never drop a part needed to understand or distinguish the task.
 Example: "Refactor PR #2638 Playwright specs".
+Match the user's predominant language, preserving technical identifiers verbatim.
 
 Branch style:
 A short task-shaped slug preserving the operation, target, and explicit identifier when present.

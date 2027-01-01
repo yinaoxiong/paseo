@@ -414,6 +414,30 @@ describe("file explorer service", () => {
     }
   });
 
+  it.each([
+    ["notes.md", "# Notes", "text/plain"],
+    ["notes.txt", "plain text", "text/plain"],
+    ["settings.json", '{"enabled":true}', "application/json"],
+    ["sample.ts", "export const value = 1;", "text/plain"],
+  ])("sniffs the MIME of a binary transfer without transcoding %s", async (name, text, mime) => {
+    const root = await createTempDir("paseo-file-download-mime-");
+    try {
+      await writeFile(path.join(root, name), text);
+      await streamExplorerFile(
+        { root, relativePath: name },
+        async (file) => {
+          expect(file).toMatchObject({ kind: "text", mimeType: mime, encoding: "binary" });
+          const chunks: Uint8Array[] = [];
+          for await (const chunk of file.chunks) chunks.push(chunk);
+          expect(Buffer.concat(chunks).toString("utf8")).toBe(text);
+        },
+        { detectEncoding: false },
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("classifies sampled text when UTF-8 crosses the sample boundary", async () => {
     const root = await createTempDir("paseo-file-stream-utf8-");
 

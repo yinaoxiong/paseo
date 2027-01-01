@@ -19,8 +19,11 @@ import {
 import type { DaemonTransportFactory } from "@getpaseo/client/internal/daemon-client-transport-types";
 import type { HostDirectory } from "@getpaseo/protocol/hosts";
 import type { ConnectedHosts } from "../../connected-hosts/index.js";
+import { resolveAdapter, withLegacyProfileFeatureValues } from "../option-controls.js";
+import { projectCompactUsageEntry } from "../tools/usage-projection.js";
 import {
   CreateAgentSettingsInputSchema,
+  normalizeMcpAgentLabels,
   normalizeSystemPrompt,
   resolveRequiredProviderModel,
 } from "../mcp-shared.js";
@@ -32,6 +35,7 @@ import {
   toWorkspaceMcpListItem,
 } from "../discovery-projections.js";
 import { formatRecentAgentActivity, normalizeAgentActivityLimit } from "../activity-curator.js";
+import { lastAssistantMessageText } from "../assistant-message.js";
 import {
   inheritAgentBackground,
   inheritWorkspaceBackground,
@@ -97,6 +101,9 @@ export interface HostOperations {
   getStatus: HostOperation;
   getActivity: HostOperation;
   listAgents: HostOperation;
+  listProfiles: HostOperation;
+  archiveAgent: HostOperation;
+  unarchiveAgent: HostOperation;
 }
 /** Connection authority at the host boundary, independent of child lifecycle. */
 export class HostObservationError extends Error {
@@ -151,6 +158,14 @@ class RoutedToolClient extends DaemonClient {
     const result = await Promise.race([creation, this.loss]);
     if (result instanceof DaemonConnectionError) throw result;
     return result;
+  }
+
+  override getDaemonConfig(...args: Parameters<DaemonClient["getDaemonConfig"]>) {
+    return this.untilDisconnected(super.getDaemonConfig(...args));
+  }
+
+  override listUsageReports(...args: Parameters<DaemonClient["listUsageReports"]>) {
+    return this.untilDisconnected(super.listUsageReports(...args));
   }
 
   override createAgent(...args: Parameters<DaemonClient["createAgent"]>) {
@@ -289,13 +304,24 @@ const remoteCreate = z
     settings: CreateAgentSettingsInputSchema.optional(),
   })
   .strict();
+const remoteArchiveAgentId = z
+  .string()
+  .regex(
+    /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i,
+    "Remote archive and unarchive require the full agent UUID",
+  );
+
 const result = (structuredContent: unknown): PaseoToolResult => ({
   content: [],
   structuredContent,
 });
 
+const MAX_LIST_AGENT_IDS = 100;
+const REMOTE_AGENT_ID_FETCH_CONCURRENCY = 8;
+
 interface ParsedListAgentsArgs {
   query?: string;
+  agentIds?: string[];
   workspaceId?: string;
   cwd?: string;
   statuses?: AgentSnapshotPayload["status"][];
@@ -320,10 +346,39 @@ function normalizeOptionalString(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function parseOptionalAgentIds(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw new PaseoToolInputError("agentIds must be a non-empty array of agent IDs");
+  }
+  if (value.length === 0 || value.length > MAX_LIST_AGENT_IDS) {
+    throw new PaseoToolInputError(`agentIds must contain between 1 and ${MAX_LIST_AGENT_IDS} IDs`);
+  }
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (typeof entry !== "string") {
+      throw new PaseoToolInputError("agentIds entries must be non-empty strings");
+    }
+    const trimmed = entry.trim();
+    if (!trimmed) {
+      throw new PaseoToolInputError("agentIds entries must be non-empty strings");
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      deduped.push(trimmed);
+    }
+  }
+  return deduped;
+}
+
 function parseListAgentsArgs(args: Record<string, unknown>): ParsedListAgentsArgs {
-  const labels = args.labels as Record<string, string> | undefined;
+  const labels = normalizeMcpAgentLabels(args.labels as Record<string, string> | undefined);
+  const agentIds = parseOptionalAgentIds(args.agentIds);
+  const defaultLimit = agentIds ? Math.min(Math.max(20, agentIds.length), MAX_LIST_AGENT_IDS) : 20;
   return {
     query: normalizeOptionalString(args.query),
+    agentIds,
     workspaceId: normalizeOptionalString(args.workspaceId),
     cwd: normalizeOptionalString(args.cwd),
     statuses: args.statuses as AgentSnapshotPayload["status"][] | undefined,
@@ -331,8 +386,266 @@ function parseListAgentsArgs(args: Record<string, unknown>): ParsedListAgentsArg
     hasLabels: Boolean(labels && Object.keys(labels).length > 0),
     includeArchived: args.includeArchived === true,
     includeBackground: args.includeBackground === true,
-    limit: typeof args.limit === "number" ? args.limit : 20,
+    limit: typeof args.limit === "number" ? args.limit : defaultLimit,
   };
+}
+
+function isRemoteAmbiguousIdentifierError(error: unknown): boolean {
+  if (error instanceof DaemonConnectionError) return false;
+  return (
+    error instanceof Error &&
+    /^Agent (?:identifier|title) "[\s\S]+" is ambiguous \(/.test(error.message)
+  );
+}
+
+function assertRemoteAgentIdsCwdFilter(cwd: string | undefined): void {
+  if (!cwd) return;
+  if (!posix.isAbsolute(cwd) && !win32.isAbsolute(cwd)) {
+    throw new PaseoToolInputError(
+      "Home-relative or relative cwd filters are not supported with remote agentIds; pass an absolute path on the target host.",
+    );
+  }
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  mapper: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = Array.from<R>({ length: items.length });
+  let nextIndex = 0;
+  let failed = false;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (!failed) {
+        const current = nextIndex;
+        nextIndex += 1;
+        if (current >= items.length) return;
+        try {
+          results[current] = await mapper(items[current]);
+        } catch (error) {
+          failed = true;
+          throw error;
+        }
+      }
+    }),
+  );
+  return results;
+}
+
+interface RemoteWorkspaceLookupInfo {
+  isBackground: boolean;
+  workspace: { title?: string | null; displayName: string; branch?: string | null } | null;
+}
+
+async function lookupRemoteWorkspaceInfo(
+  client: DaemonClient,
+  workspaceId: string,
+  options: {
+    hasDiscoveryQuery: boolean;
+    hasWorkspaceArchiveList: boolean;
+    includeArchived: boolean;
+    needBackgroundCheck: boolean;
+  },
+): Promise<RemoteWorkspaceLookupInfo> {
+  const active = options.hasDiscoveryQuery
+    ? await client.fetchWorkspace(workspaceId)
+    : await client.findWorkspace(workspaceId);
+  if (active) {
+    return {
+      isBackground: active.background === true,
+      workspace: {
+        title: null,
+        displayName: active.name,
+        branch: active.gitRuntime?.currentBranch ?? active.branch ?? null,
+      },
+    };
+  }
+  if (!options.includeArchived || !options.hasWorkspaceArchiveList) {
+    return { isBackground: false, workspace: null };
+  }
+  if (options.needBackgroundCheck) {
+    const visibleArchived = await client.listArchivedWorkspaces({
+      limit: 1,
+      workspaceId,
+      includeBackground: false,
+    });
+    const visibleRow = visibleArchived.workspaces.find((row) => row.workspaceId === workspaceId);
+    if (visibleRow) {
+      return {
+        isBackground: false,
+        workspace: {
+          title: null,
+          displayName: visibleRow.name,
+          branch: visibleRow.branch,
+        },
+      };
+    }
+  }
+  const allArchived = await client.listArchivedWorkspaces({
+    limit: 1,
+    workspaceId,
+    includeBackground: true,
+  });
+  const archivedRow = allArchived.workspaces.find((row) => row.workspaceId === workspaceId);
+  if (archivedRow) {
+    return {
+      isBackground: options.needBackgroundCheck,
+      workspace: {
+        title: null,
+        displayName: archivedRow.name,
+        branch: archivedRow.branch,
+      },
+    };
+  }
+  return { isBackground: false, workspace: null };
+}
+
+async function fetchRemoteAgentsByIds(client: DaemonClient, parsed: ParsedListAgentsArgs) {
+  assertRemoteAgentIdsCwdFilter(parsed.cwd);
+  const requestedIds = parsed.agentIds ?? [];
+  const labelEntries = Object.entries(parsed.labels ?? {});
+  const statusSet = parsed.statuses?.length ? new Set(parsed.statuses) : null;
+  const fetched = await mapWithConcurrency(
+    requestedIds,
+    REMOTE_AGENT_ID_FETCH_CONCURRENCY,
+    async (id) => {
+      try {
+        const response = await client.fetchAgent(id);
+        const agent = response?.agent;
+        if (!agent || agent.id !== id || agent.internal || agent.providerUnavailable) {
+          return null;
+        }
+        if (!parsed.includeArchived && agent.archivedAt) return null;
+        if (!parsed.includeBackground && agent.background) return null;
+        if (parsed.workspaceId && agent.workspaceId !== parsed.workspaceId) return null;
+        if (statusSet && !statusSet.has(agent.status)) return null;
+        if (!labelEntries.every(([key, value]) => agent.labels?.[key] === value)) return null;
+        return { agent, project: response.project ?? null };
+      } catch (error) {
+        if (isRemoteAmbiguousIdentifierError(error)) {
+          return null;
+        }
+        throw error;
+      }
+    },
+  );
+  const prefiltered = fetched.filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+  const needBackgroundCheck = !parsed.includeBackground;
+  const needQueryWorkspace = Boolean(parsed.query);
+  const workspaceIdsToCheck = [
+    ...new Set(
+      prefiltered.flatMap((entry) => {
+        if (!entry.agent.workspaceId) return [];
+        const needsBg = needBackgroundCheck && !entry.agent.background;
+        const needsMeta = needQueryWorkspace && entry.project === null;
+        return needsBg || needsMeta ? [entry.agent.workspaceId] : [];
+      }),
+    ),
+  ];
+
+  const workspaceInfoById = new Map<string, RemoteWorkspaceLookupInfo>();
+  if (workspaceIdsToCheck.length > 0) {
+    const features = client.getLastServerInfoMessage()?.features;
+    const hasDiscoveryQuery = features?.discoveryQuery === true;
+    const hasWorkspaceArchiveList = features?.workspaceArchiveList === true;
+    const resolved = await mapWithConcurrency(
+      workspaceIdsToCheck,
+      REMOTE_AGENT_ID_FETCH_CONCURRENCY,
+      async (workspaceId) =>
+        [
+          workspaceId,
+          await lookupRemoteWorkspaceInfo(client, workspaceId, {
+            hasDiscoveryQuery,
+            hasWorkspaceArchiveList,
+            includeArchived: parsed.includeArchived,
+            needBackgroundCheck,
+          }),
+        ] as const,
+    );
+    for (const [workspaceId, info] of resolved) {
+      workspaceInfoById.set(workspaceId, info);
+    }
+  }
+
+  const entries = prefiltered
+    .filter((entry) => {
+      if (!needBackgroundCheck || !entry.agent.workspaceId) return true;
+      return workspaceInfoById.get(entry.agent.workspaceId)?.isBackground !== true;
+    })
+    .map((entry) => ({
+      agent: entry.agent,
+      project: entry.project,
+      workspace: entry.agent.workspaceId
+        ? (workspaceInfoById.get(entry.agent.workspaceId)?.workspace ?? null)
+        : null,
+    }));
+
+  return selectCompatAgentMcpList(entries, parsed);
+}
+
+function remoteWaitForFinishError(settled: {
+  status: string;
+  final: { status: string } | null;
+  error: string | null;
+  lastMessage: string | null;
+}): string | null {
+  if (!settled.error) return null;
+  if (!settled.final) return settled.error;
+  if (settled.status === "error" && !settled.lastMessage && settled.final.status !== "error") {
+    return settled.error;
+  }
+  return null;
+}
+
+async function fetchRemoteFinalMessageActivity(
+  client: DaemonClient,
+  agent: { id: string; status: string; currentModeId: string | null },
+) {
+  const isSettled = agent.status !== "running" && agent.status !== "initializing";
+  if (isSettled) {
+    const tail = await client.fetchAgentTimeline(agent.id, {
+      direction: "tail",
+      limit: 1,
+    });
+    if (tail.entries.length === 0) {
+      return result({
+        agentId: agent.id,
+        updateCount: 0,
+        content: "No assistant message to display.",
+        currentModeId: agent.currentModeId,
+      });
+    }
+    const settled = await client.waitForFinish(agent.id, 100);
+    if (settled.status !== "timeout") {
+      const waitError = remoteWaitForFinishError(settled);
+      if (waitError) {
+        throw new Error(waitError);
+      }
+      const finalMessage = settled.lastMessage?.trim();
+      if (finalMessage) {
+        return result({
+          agentId: agent.id,
+          updateCount: tail.window?.maxSeq ?? tail.entries.length,
+          content: finalMessage,
+          currentModeId: settled.final?.currentModeId ?? agent.currentModeId,
+        });
+      }
+    }
+  }
+  const timeline = await client.fetchAllAgentTimeline(agent.id, {
+    projection: "projected",
+  });
+  const finalMessage = lastAssistantMessageText(
+    timeline.entries.map((entry) => ({ item: entry.item, turnId: entry.turnId })),
+  )?.trim();
+  return result({
+    agentId: agent.id,
+    updateCount: timeline.totalCount ?? timeline.entries.length,
+    content: finalMessage || "No assistant message to display.",
+    currentModeId: agent.currentModeId,
+  });
 }
 
 function parseListWorkspacesArgs(args: Record<string, unknown>): ParsedListWorkspacesArgs {
@@ -446,6 +759,51 @@ async function fetchAllCompatWorkspaces(
   return collected;
 }
 
+async function listRemoteProfiles(client: DaemonClient): Promise<PaseoToolResult> {
+  const { config } = await client.getDaemonConfig();
+  const profiles = (config.agentProfiles ?? []).map(withLegacyProfileFeatureValues);
+  if (config.usage?.enabled === false || !profiles.length) return result({ profiles });
+
+  function extendsOf(provider: string) {
+    const parent = config.providers?.[provider]?.extends;
+    return typeof parent === "string" ? parent : undefined;
+  }
+
+  // Usage is optional on older hosts. Keep the route alive only for the lookup budget.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const response = await Promise.race([
+      client.listUsageReports(),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), 1500);
+      }),
+    ]);
+    if (!response) return result({ profiles });
+    const usage = new Map<string, ReturnType<typeof projectCompactUsageEntry>>();
+    const matched = profiles.map((profile) => {
+      const adapter = resolveAdapter({ provider: profile.provider, extendsOf });
+      // A cycle has no base provider. Only an exact match is meaningful in that case.
+      const base = extendsOf(adapter) ? profile.provider : adapter;
+      const ids: string[] = [];
+      for (const entry of response.reports) {
+        if (entry.sourceId !== profile.provider && entry.sourceId !== base) continue;
+        if (!usage.has(entry.id)) usage.set(entry.id, projectCompactUsageEntry(entry));
+        ids.push(entry.id);
+      }
+      return ids.length ? { ...profile, usageReportIds: ids } : profile;
+    });
+    return usage.size
+      ? result({ profiles: matched, usage: Object.fromEntries(usage) })
+      : result({ profiles });
+  } catch (error) {
+    if (error instanceof DaemonConnectionError && error.code === "DAEMON_CONNECTION_LOST")
+      throw error;
+    return result({ profiles });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function createHostResolver(input: {
   serverId: string;
   local: HostOperations;
@@ -471,7 +829,8 @@ export function createHostResolver(input: {
           async createAgent(args) {
             const parsed = remoteCreate.parse(args);
             const { provider, model } = resolveRequiredProviderModel(parsed.provider);
-            input.callerPolicy.assertMutableLabels(parsed.labels);
+            const normalizedLabels = normalizeMcpAgentLabels(parsed.labels);
+            input.callerPolicy.assertMutableLabels(normalizedLabels);
             const caller = input.caller();
             // Same-provider children inherit the caller's mode, as they would on the same host.
             const modeId =
@@ -481,7 +840,7 @@ export function createHostResolver(input: {
             if (!workspace) throw new Error(`Workspace ${parsed.workspaceId} not found`);
             const detached = parsed.detached === true;
             const labels = {
-              ...parsed.labels,
+              ...normalizedLabels,
               ...(input.callerAgentId && !detached
                 ? parentAddressLabels({ agentId: input.callerAgentId, serverId: input.serverId })
                 : {}),
@@ -571,6 +930,47 @@ export function createHostResolver(input: {
               guidance: receipt.deliveryStatus === "queued" ? queuedGuidance : dispatchedGuidance,
             });
           },
+          async unarchiveAgent(args) {
+            const agentId = remoteArchiveAgentId.parse(args.agentId);
+            try {
+              const receipt = await client.unarchiveAgentWithReceipt(agentId);
+              if (receipt.agentId !== agentId || receipt.changed === undefined)
+                throw Object.assign(
+                  new Error(
+                    "Unarchive outcome is unknown. The destination returned no change receipt. Check the same agent before retrying.",
+                  ),
+                  { outcome: "unknown" },
+                );
+              return result({ success: true, agentId, archivedAt: null, changed: receipt.changed });
+            } catch (error) {
+              if (error instanceof DaemonConnectionError) {
+                throw new DaemonConnectionError(
+                  `${error.message}. Unarchive outcome is unknown; use get_agent_status with the same serverId and agentId before deciding whether to retry. Restored metadata does not prove provider health or that work started.`,
+                  error.code,
+                  { serverId: destination, outcome: "unknown", cause: error },
+                );
+              }
+              throw error;
+            }
+          },
+          async archiveAgent(args) {
+            const agentId = remoteArchiveAgentId.parse(args.agentId);
+            try {
+              const { archivedAt } = await client.archiveAgent(agentId);
+              return result({ success: true, agentId, archivedAt });
+            } catch (error) {
+              if (error instanceof DaemonConnectionError) {
+                // The destination may have archived the agent before its response was lost.
+                // Do not replay the mutation or turn an archive marker into a completion receipt.
+                throw new DaemonConnectionError(
+                  `${error.message}. Archive outcome is unknown; use get_agent_status with the same serverId and agentId before deciding whether to retry. archivedAt alone does not confirm runtime shutdown and child cleanup completed.`,
+                  error.code,
+                  { serverId: destination, outcome: "unknown", cause: error },
+                );
+              }
+              throw error;
+            }
+          },
           async getStatus(args) {
             const agent = (await client.fetchAgent(args.agentId as string))?.agent;
             if (!agent) throw new Error(`Agent ${args.agentId} not found`);
@@ -578,9 +978,13 @@ export function createHostResolver(input: {
           },
           async getActivity(args) {
             const requestedId = args.agentId as string;
-            const effectiveLimit = normalizeAgentActivityLimit(args.limit as number | undefined);
+            const finalMessageOnly = args.finalMessageOnly === true;
             const agent = (await client.fetchAgent(requestedId))?.agent;
             if (!agent) throw new Error(`Agent ${requestedId} not found`);
+            if (finalMessageOnly) {
+              return fetchRemoteFinalMessageActivity(client, agent);
+            }
+            const effectiveLimit = normalizeAgentActivityLimit(args.limit as number | undefined);
             const history = await client.fetchAllAgentTimeline(agent.id, {
               maxEntries: effectiveLimit,
               projection: "projected",
@@ -596,8 +1000,13 @@ export function createHostResolver(input: {
               currentModeId: agent.currentModeId,
             });
           },
+          listProfiles: () => listRemoteProfiles(client),
           async listAgents(args) {
             const parsed = parseListAgentsArgs(args);
+
+            if (parsed.agentIds) {
+              return result(await fetchRemoteAgentsByIds(client, parsed));
+            }
 
             if (client.getLastServerInfoMessage()?.features?.discoveryQuery === true) {
               return result(await fetchRemoteAgentsDirect(client, parsed));

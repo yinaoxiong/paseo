@@ -122,7 +122,7 @@ const READ_FILE_OPEN_FLAGS =
   process.platform === "win32" ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NOFOLLOW;
 const ACCESS_OUTSIDE_WORKSPACE_MESSAGE = "Access outside of workspace is not allowed";
 
-function fileRevision(stats: BigIntStats): string {
+export function fileRevision(stats: BigIntStats): string {
   return `${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeNs}`;
 }
 
@@ -323,6 +323,7 @@ export async function readExplorerFileBytes({
 export async function streamExplorerFile(
   { root, relativePath }: ReadFileParams,
   consume: (file: FileExplorerFileStream) => Promise<void>,
+  { detectEncoding } = { detectEncoding: true },
 ): Promise<void> {
   const filePath = await resolveScopedPath({ root, relativePath });
   const handle = await openFileForRead(filePath.resolvedPath);
@@ -336,15 +337,14 @@ export async function streamExplorerFile(
     const advertisedSize = Number(stats.size);
     const advertisedRevision = fileRevision(stats);
     const ext = path.extname(filePath.resolvedPath).toLowerCase();
-    const isImage = ext in IMAGE_MIME_TYPES;
-    const isBinary =
-      isImage || ext in BINARY_MIME_TYPES || (await isFileHandleBinary(handle, advertisedSize));
     let kind: ExplorerFileKind = "text";
     let mimeType = textMimeTypeForExtension(ext);
-    if (isImage) {
+    if (!detectEncoding) {
+      ({ kind, mimeType } = await sniffFileType(handle, ext));
+    } else if (ext in IMAGE_MIME_TYPES) {
       kind = "image";
       mimeType = IMAGE_MIME_TYPES[ext];
-    } else if (isBinary) {
+    } else if (ext in BINARY_MIME_TYPES || (await isFileHandleBinary(handle, advertisedSize))) {
       kind = "binary";
       mimeType = BINARY_MIME_TYPES[ext] ?? "application/octet-stream";
     }
@@ -352,7 +352,7 @@ export async function streamExplorerFile(
     await consume({
       path: normalizeRelativePath({ root, targetPath: filePath.requestedPath }),
       kind,
-      encoding: isBinary ? "binary" : "utf-8",
+      encoding: !detectEncoding || kind !== "text" ? "binary" : "utf-8",
       mimeType,
       size: advertisedSize,
       modifiedAt: stats.mtime.toISOString(),
@@ -581,12 +581,13 @@ export async function getDownloadableFileInfo({ root, relativePath }: ReadFilePa
   fileName: string;
   mimeType: string;
   size: number;
+  revision: string;
 }> {
   const filePath = await resolveScopedPath({ root, relativePath });
   const handle = await openFileForRead(filePath.resolvedPath);
 
   try {
-    const stats = await handle.stat();
+    const stats = await handle.stat({ bigint: true });
 
     if (!stats.isFile()) {
       throw new Error("Requested path is not a file");
@@ -602,7 +603,8 @@ export async function getDownloadableFileInfo({ root, relativePath }: ReadFilePa
       absolutePath: filePath.resolvedPath,
       fileName: path.basename(filePath.requestedPath),
       mimeType,
-      size: stats.size,
+      size: Number(stats.size),
+      revision: fileRevision(stats),
     };
   } finally {
     await handle.close();

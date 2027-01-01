@@ -7,6 +7,7 @@ export interface DownloadTokenEntry {
   fileName: string;
   mimeType: string;
   size: number;
+  revision?: string;
   expiresAt: number;
   /** Live authorization predicate evaluated at HTTP download time (e.g. session scope). */
   isAllowed?: () => boolean;

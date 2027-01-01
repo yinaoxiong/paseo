@@ -141,6 +141,7 @@ export function createFetchAgentsPager() {
 }
 
 export interface QueryAgentsInput {
+  agentIds?: readonly string[];
   query?: string;
   order?: "updated_at" | "attention";
   sort?: readonly SortSpec<FetchAgentsSortKey>[];
@@ -379,7 +380,7 @@ export function agentQueryMatchClass(
   query: string,
   agent: AgentQueryMatchable,
   project: ProjectPlacementPayload | null,
-  workspace?: PersistedWorkspaceRecord | null,
+  workspace?: { title?: string | null; displayName?: string; branch?: string | null } | null,
 ): MatchClass | null {
   const trimmed = query.trim();
   if (!trimmed) return "word";
@@ -464,6 +465,7 @@ type ResolvedWorkspaceScope =
     };
 
 interface NormalizedBoundedFilter {
+  agentIds?: ReadonlySet<string>;
   workspaceId?: string;
   cwd?: string;
   statuses?: readonly AgentSnapshotPayload["status"][];
@@ -688,6 +690,10 @@ function resolveInitialBatchSize(hasSearch: boolean, limit: number | undefined):
   return Math.min(SCAN_BATCH_SIZE, limit + 1);
 }
 
+function matchesRequestedAgent(filter: NormalizedBoundedFilter, id: string): boolean {
+  return !filter.agentIds || filter.agentIds.has(id);
+}
+
 function normalizeBoundedFilter(
   input: QueryAgentsInput,
   options: { requireWorkspaceId: boolean },
@@ -699,6 +705,10 @@ function normalizeBoundedFilter(
     .map((key) => key.trim())
     .filter((key) => key.length > 0);
   return {
+    agentIds:
+      input.agentIds === undefined
+        ? undefined
+        : new Set(input.agentIds.map((id) => id.trim()).filter((id) => id.length > 0)),
     workspaceId: input.workspaceId?.trim() || undefined,
     cwd: input.cwd?.trim() || undefined,
     statuses: input.statuses?.length ? input.statuses : undefined,
@@ -952,6 +962,14 @@ export class AgentDirectory {
     const filter = normalizeBoundedFilter(input, {
       requireWorkspaceId: requiresWorkspaceId(input),
     });
+    if (filter.agentIds?.size === 0) {
+      return {
+        entries: [],
+        ...(options.includeTotalCount ? { totalCount: 0 } : {}),
+        hasMore: false,
+        nextCursor: null,
+      };
+    }
 
     const getPlacement = this.createCachedPlacementLoader(filter.activePlacementsByWorkspaceId);
     const getWorkspaceRecord = this.createCachedWorkspaceLoader();
@@ -1198,6 +1216,7 @@ export class AgentDirectory {
     const win32DrivePrefix = filter.cwd ? resolveWin32DrivePrefix() : undefined;
     const sqlFilter: AgentQueryFilter = {
       ...workspaceScopeSqlFilter(workspaceScope),
+      ...(filter.agentIds ? { agentIds: [...filter.agentIds] } : {}),
       archived: filter.archived,
       excludeBackgroundAgents: workspaceScope.excludeBackgroundAgents,
       ...(filter.statuses ? { statuses: filter.statuses } : {}),
@@ -1231,7 +1250,9 @@ export class AgentDirectory {
   ): Promise<{ overlay: OrderedDirectoryItem[]; overlayExcludeIds: string[] }> {
     const { filter, workspaceScope, providers } = ctx;
     const directions = resolveAgentRowOrderDirections(order);
-    const allLive = this.deps.manager.listAgents();
+    const allLive = this.deps.manager
+      .listAgents()
+      .filter((agent) => matchesRequestedAgent(filter, agent.id));
     const liveIds = new Set(allLive.map((agent) => agent.id));
     const overlayExcludeIds = Array.from(liveIds);
 
@@ -1252,7 +1273,9 @@ export class AgentDirectory {
     // When sorting by `status_priority`, unarchived non-live stored agents with active background
     // work or awaited subagents have priority 2 in memory even while SQLite has `last_status = idle`.
     if (sortIncludesStatusPriority(order) && filter.archived !== "only") {
-      const nonLiveBusyIds = this.deps.manager.listBusyAgentIds().filter((id) => !liveIds.has(id));
+      const nonLiveBusyIds = this.deps.manager
+        .listBusyAgentIds()
+        .filter((id) => matchesRequestedAgent(filter, id) && !liveIds.has(id));
       if (nonLiveBusyIds.length > 0) {
         const busyRecords = await this.hydrateStoredIds(nonLiveBusyIds);
         for (const record of busyRecords.values()) {
@@ -1288,6 +1311,7 @@ export class AgentDirectory {
     filter: NormalizedBoundedFilter,
     workspaceScope: Exclude<ResolvedWorkspaceScope, { kind: "empty" }>,
   ): boolean {
+    if (!matchesRequestedAgent(filter, snapshot.id)) return false;
     if (snapshot.internal) return false;
     if (!this.deps.isProviderVisible(snapshot.provider)) return false;
     if (snapshot.background && workspaceScope.excludeBackgroundAgents) return false;

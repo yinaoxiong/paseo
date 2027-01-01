@@ -773,6 +773,9 @@ describe("Suite A: Core Fixes", () => {
     let agentId: string | null = null;
     try {
       agentId = await createTopLevelAgent({ settings: { features: { test_feature: true } } });
+      const internalSnapshot = daemonHandle.daemon.agentManager.getAgent(agentId);
+      expect(internalSnapshot?.config.providerOptions).toEqual({ test_feature: true });
+
       const status = await callToolStructured(topLevelClient, "get_agent_status", { agentId });
       const snapshot = z.record(z.string(), z.unknown()).parse(status.snapshot);
       expectAgentFeatureValue(snapshot, "test_feature", true);
@@ -788,6 +791,9 @@ describe("Suite A: Core Fixes", () => {
         provider: "claude/claude-test-model",
         settings: { features: { test_feature: true } },
       });
+      const internalSnapshot = daemonHandle.daemon.agentManager.getAgent(agentId);
+      expect(internalSnapshot?.config.providerOptions).toEqual({ test_feature: true });
+
       const status = await callToolStructured(topLevelClient, "get_agent_status", { agentId });
       const snapshot = z.record(z.string(), z.unknown()).parse(status.snapshot);
       expectAgentFeatureValue(snapshot, "test_feature", true);
@@ -805,6 +811,9 @@ describe("Suite A: Core Fixes", () => {
         settings: { features: { test_feature: true } },
       });
       expect(updated.success).toBe(true);
+      const internalSnapshot = daemonHandle.daemon.agentManager.getAgent(agentId);
+      expect(internalSnapshot?.config.providerOptions).toEqual({ test_feature: true });
+
       const status = await callToolStructured(topLevelClient, "get_agent_status", { agentId });
       const snapshot = z.record(z.string(), z.unknown()).parse(status.snapshot);
       expectAgentFeatureValue(snapshot, "test_feature", true);
@@ -1066,6 +1075,52 @@ describe("Suite C: Schedule Tools", () => {
         (schedule) => schedule.name === createArgs.name,
       );
       expect(named).toHaveLength(1);
+    } finally {
+      await deleteScheduleIfPresent(scheduleId);
+    }
+  });
+
+  test("create_schedule and update_schedule set and clear thinking while preserving archive on finish", async () => {
+    let scheduleId: string | null = null;
+    try {
+      const created = await callToolStructured(topLevelClient, "create_schedule", {
+        prompt: "say hello",
+        cron: "*/5 * * * *",
+        name: "Parity thinking schedule",
+        provider: "codex/gpt-5.4",
+        thinking: "low",
+        archiveOnFinish: false,
+      });
+      scheduleId = str(created.id);
+      expect(created.target).toMatchObject({
+        type: "new-agent",
+        config: {
+          provider: "codex",
+          model: "gpt-5.4",
+          thinkingOptionId: "low",
+          archiveOnFinish: false,
+        },
+      });
+
+      const raised = await callToolStructured(topLevelClient, "update_schedule", {
+        id: scheduleId,
+        thinking: "high",
+      });
+      expect(raised.target).toMatchObject({ config: { thinkingOptionId: "high" } });
+
+      const cleared = await callToolStructured(topLevelClient, "update_schedule", {
+        id: scheduleId,
+        thinking: null,
+      });
+      expect(cleared.target).toEqual({
+        type: "new-agent",
+        config: {
+          provider: "codex",
+          cwd: expect.any(String),
+          model: "gpt-5.4",
+          archiveOnFinish: false,
+        },
+      });
     } finally {
       await deleteScheduleIfPresent(scheduleId);
     }

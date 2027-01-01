@@ -66,3 +66,128 @@ test("auto-name preserves workspace archival that lands during its metadata writ
     archivedAt,
   });
 });
+
+import { describe, vi } from "vitest";
+import * as worktrees from "./paseo-worktree-service.js";
+import type { StoredAgentRecord } from "./agent/agent-storage.js";
+import { asAgentManager } from "./test-utils/session-stubs.js";
+
+describe("first active agent receives only the matching workspace generation", () => {
+  test.each(["directory", "worktree"] as const)(
+    "%s consumes a late result once, preserves an explicit workspace title and sorts ties",
+    async (kind) => {
+      const now = "2026-01-01T00:00:00.000Z";
+      let workspace = createPersistedWorkspaceRecord({
+        workspaceId: "w",
+        projectId: "p",
+        cwd: "/project",
+        kind,
+        displayName: "project",
+        title: "seed",
+        createdAt: now,
+        updatedAt: now,
+      });
+      const record: StoredAgentRecord = {
+        id: "a",
+        workspaceId: "w",
+        cwd: "/project",
+        createdAt: now,
+        updatedAt: now,
+        provider: "codex",
+        lastStatus: "closed",
+        title: "seed",
+        labels: {},
+        metadata: {},
+      };
+      const listByWorkspaces = vi.fn(async () => [
+        { ...record, id: "0", createdAt: "2027-01-01T00:00:00.000Z" },
+        { ...record, id: "1", internal: true },
+        { ...record, id: "2", background: true },
+        { ...record, id: "3", archivedAt: now },
+        { ...record, id: "b" },
+        record,
+      ]);
+      const cas = vi.fn(async () => true);
+      const emitted = deferred();
+      const name = vi.fn(async () => ({ title: "字".repeat(80), branch: null }));
+      const auto = new WorkspaceAutoName({
+        agentManager: asAgentManager({ setTitleIfUnchanged: cas }),
+        agentStorage: { listByWorkspaces },
+        workspaceRegistry: { update: async (_id, update) => (workspace = update(workspace)) },
+        workspaceGitService: {} as WorkspaceGitService,
+        projectConfigStore: createTestProjectConfigStore(),
+        providerSnapshotManager: {} as ProviderSnapshotManager,
+        readDaemonConfig: () => ({}),
+        gitMutation: { notifyGitMutation: async () => {} },
+        emitWorkspaceUpdateForCwd: async () => emitted.resolve(),
+        emitWorkspaceUpdateForWorkspaceId: async () => emitted.resolve(),
+        logger: pino({ level: "silent" }),
+        generateWorkspaceName: name,
+      });
+      const firstAgentContext = { prompt: "seed" };
+      auto.registerFirstAgent("w", { id: "a", expectedTitle: "seed" });
+      if (kind === "directory")
+        auto.scheduleForDirectory({ ...workspace, firstAgentContext }, { preserveTitle: true });
+      else auto.scheduleForWorktree({ workspace, firstAgentContext }, { preserveTitle: true });
+      await emitted.promise;
+      expect(name).toHaveBeenCalledOnce();
+      expect(workspace.title).toBe("seed");
+      expect(listByWorkspaces).toHaveBeenCalledWith(["w"]);
+      expect(cas).toHaveBeenCalledExactlyOnceWith("a", "seed", "字".repeat(60));
+    },
+  );
+
+  test.each([false, true])(
+    "worktree callback runs once even when rename fails (%s)",
+    async (failRename) => {
+      const branch = vi
+        .spyOn(worktrees, "attemptFirstAgentBranchAutoName")
+        .mockImplementation(async (input) => {
+          await input.generateBranchNameFromContext({
+            cwd: input.cwd,
+            firstAgentContext: input.firstAgentContext!,
+          });
+          if (failRename) throw new Error("rename failed");
+          return { attempted: true, renamed: false, branchName: null };
+        });
+      const generate = vi.fn(async () =>
+        failRename ? { title: "valid title", branch: "valid-branch" } : null,
+      );
+      const now = "2026-01-01T00:00:00.000Z";
+      const workspace = createPersistedWorkspaceRecord({
+        workspaceId: "w",
+        projectId: "p",
+        cwd: "/project",
+        kind: "worktree",
+        displayName: "project",
+        createdAt: now,
+        updatedAt: now,
+      });
+      const update = vi.fn(async () => workspace);
+      const auto = new WorkspaceAutoName({
+        agentManager: asAgentManager({}),
+        workspaceRegistry: { update },
+        workspaceGitService: {} as WorkspaceGitService,
+        projectConfigStore: createTestProjectConfigStore(),
+        providerSnapshotManager: {} as ProviderSnapshotManager,
+        readDaemonConfig: () => ({}),
+        gitMutation: { notifyGitMutation: async () => {} },
+        emitWorkspaceUpdateForCwd: async () => {},
+        emitWorkspaceUpdateForWorkspaceId: async () => {},
+        logger: pino({ level: "silent" }),
+        generateWorkspaceName: generate,
+      });
+      vi.useFakeTimers();
+      try {
+        auto.scheduleForWorktree({ workspace, firstAgentContext: { prompt: "seed" } });
+        await vi.runAllTimersAsync();
+        expect(branch).toHaveBeenCalledOnce();
+        expect(generate).toHaveBeenCalledOnce();
+        expect(update).toHaveBeenCalledTimes(failRename ? 1 : 0);
+      } finally {
+        branch.mockRestore();
+        vi.useRealTimers();
+      }
+    },
+  );
+});

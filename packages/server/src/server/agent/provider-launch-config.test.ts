@@ -14,6 +14,8 @@ import {
   sanitizeProviderEnvOverlay,
   type ProviderRuntimeSettings,
 } from "./provider-launch-config.js";
+import { BUILTIN_PROVIDER_IDS } from "@getpaseo/protocol/provider-manifest";
+import { ProviderOverridesSchema } from "@getpaseo/protocol/provider-config";
 
 const originalPath = process.env.PATH;
 const tempDirs: string[] = [];
@@ -403,6 +405,14 @@ describe("createProviderEnv", () => {
 });
 
 describe("ProviderOverrideSchema", () => {
+  test.each(BUILTIN_PROVIDER_IDS)(
+    "accepts custom providers extending the built-in %s",
+    (provider) => {
+      const overrides = { personal: { extends: provider, label: "Personal provider" } };
+      expect(ProviderOverridesSchema.parse(overrides)).toEqual(overrides);
+    },
+  );
+
   test("accepts built-in override fields", () => {
     const parsed = ProviderOverrideSchema.parse({
       command: ["custom-claude", "--json"],
@@ -455,7 +465,7 @@ describe("ProviderOverrideSchema", () => {
 });
 
 describe("migrateProviderSettings", () => {
-  const builtinProviderIds = ["claude", "codex", "copilot", "opencode", "pi", "omp"];
+  const builtinProviderIds = BUILTIN_PROVIDER_IDS;
 
   test("passes through entries already in the new format", () => {
     const migrated = migrateProviderSettings(

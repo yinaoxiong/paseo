@@ -3,8 +3,54 @@ import { mkdirSync, writeFileSync, readdirSync, readlinkSync, realpathSync, syml
 import { once } from "node:events";
 import { get, type IncomingMessage } from "node:http";
 import path from "path";
+import { open, stat, truncate } from "node:fs/promises";
 import { createTempDirSync } from "../../test-utils/temp-dir.js";
+import {
+  DiskDownloadDestination,
+  fileSha256,
+  recordDownloadProof,
+} from "../test-utils/file-download.js";
 import { createDaemonTestContext, type DaemonTestContext } from "../test-utils/index.js";
+
+async function requestHttpDownload(ctx: DaemonTestContext, cwd: string, name: string) {
+  const ticket = await ctx.client.requestDownloadToken(cwd, name);
+  expect(ticket.error).toBeNull();
+  expect(ticket.revision).toBeTruthy();
+  if (!ticket.token) throw new Error("No download token");
+  const url = new URL("/api/files/download", "http://127.0.0.1:" + ctx.daemon.port);
+  url.searchParams.set("token", ticket.token);
+  if (typeof ticket.size !== "number") throw new Error("No download size");
+  return {
+    url,
+    revision: ticket.revision,
+    metadata: {
+      fileName: ticket.fileName ?? name,
+      size: ticket.size,
+      mime: ticket.mimeType ?? "application/octet-stream",
+      encoding: "binary" as const,
+      modifiedAt: "",
+      revision: ticket.revision,
+    },
+  };
+}
+
+async function writeHttpBody(
+  response: Response,
+  sink: { write(chunk: Uint8Array): Promise<unknown> },
+): Promise<void> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("Missing HTTP download body");
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      await sink.write(value);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
 
 function tmpCwd(): string {
   return createTempDirSync("daemon-e2e-");
@@ -78,6 +124,13 @@ describe("daemon E2E", () => {
       ).rejects.toThrow(denied);
       const deniedToken = await ctx.client.requestDownloadToken(home, "local-credential");
       expect(deniedToken).toMatchObject({ token: null, error: denied });
+      await expect(
+        ctx.client.downloadFile({
+          cwd: home,
+          path: "hosts.json",
+          sink: new DiskDownloadDestination(path.join(worktree, "denied-download")),
+        }),
+      ).rejects.toThrow(denied);
       const suggestions = await ctx.client.getDirectorySuggestions({
         query: "",
         cwd: home,
@@ -113,6 +166,309 @@ describe("daemon E2E", () => {
       expect(download.status).toBe(200);
       expect(await download.text()).toBe("worktree file");
     });
+  });
+
+  describe("streaming file download", () => {
+    test.each([
+      { name: "empty.txt", bytes: new Uint8Array() },
+      { name: "中文 报告.txt", bytes: new TextEncoder().encode("真实文件内容\n") },
+      { name: "bytes.bin", bytes: new Uint8Array([0, 255, 13, 10, 128]) },
+    ])("writes $name through the real socket to disk", async ({ name, bytes }) => {
+      const cwd = tmpCwd();
+      const source = path.join(cwd, name);
+      const target = path.join(cwd, "received");
+      writeFileSync(source, bytes);
+      const sink = new DiskDownloadDestination(target);
+      const metadata = await ctx.client.downloadFile({ cwd, path: name, sink });
+      expect(metadata.fileName).toBe(name);
+      expect(metadata.size).toBe(bytes.byteLength);
+      await sink.commit();
+      expect(await fileSha256(target)).toBe(await fileSha256(source));
+      expect(sink.peakPendingBytes).toBeLessThanOrEqual(256 * 1024);
+      await recordDownloadProof({
+        label: `direct-${bytes.byteLength}`,
+        sourcePath: source,
+        destination: sink,
+        transport: "direct-stream",
+      });
+    });
+
+    test.each(["before-http", "after-http", "during-http"])(
+      "HTTP tickets expose a same-size source rewrite at %s",
+      async (phase) => {
+        const cwd = tmpCwd();
+        const name = "revision.bin";
+        const source = path.join(cwd, name);
+        writeFileSync(source, Buffer.alloc(16 * 1024 * 1024, 65));
+        let modified = false;
+        const mutate = async () => {
+          if (modified) return;
+          const file = await open(source, "r+");
+          try {
+            await file.write(Buffer.from([66]), 0, 1, 0);
+            modified = true;
+          } finally {
+            await file.close();
+          }
+        };
+        const sink = new DiskDownloadDestination(path.join(cwd, "received"), async () => {
+          if (phase === "during-http") await mutate();
+        });
+        try {
+          const ticket = await requestHttpDownload(ctx, cwd, name);
+          if (phase === "before-http") await mutate();
+          const response = await fetch(ticket.url, { redirect: "error" });
+          if (phase === "before-http") {
+            expect(response.status).toBe(409);
+            await response.text();
+          } else {
+            expect(response.status).toBe(200);
+            await sink.begin(ticket.metadata);
+            try {
+              await writeHttpBody(response, sink);
+            } catch (error) {
+              if (phase !== "during-http" || !modified) throw error;
+            }
+            if (phase === "after-http") await mutate();
+          }
+          expect(modified).toBe(true);
+          const current = await requestHttpDownload(ctx, cwd, name);
+          expect(current.revision).not.toBe(ticket.revision);
+          await sink.abort();
+          await expect(stat(sink.partialPath)).rejects.toMatchObject({ code: "ENOENT" });
+          await expect(stat(sink.path)).rejects.toMatchObject({ code: "ENOENT" });
+          await expectDownloadClosed(source);
+        } finally {
+          await sink.abort();
+        }
+      },
+      60_000,
+    );
+
+    test("HTTP download token streams real endpoint bytes", async () => {
+      const cwd = tmpCwd();
+      const name = "http.txt";
+      const text = "HTTP bytes on disk";
+      writeFileSync(path.join(cwd, name), text);
+      const { url } = await requestHttpDownload(ctx, cwd, name);
+      const response = await fetch(url, { redirect: "error" });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe(text);
+    });
+
+    test("streams a 128 MiB file while an independent RPC completes during a slow write", async () => {
+      const cwd = tmpCwd();
+      const source = path.join(cwd, "large.bin");
+      const file = await open(source, "wx");
+      const block = Buffer.alloc(256 * 1024);
+      for (let index = 0; index < block.length; index += 1) block[index] = index % 251;
+      try {
+        for (let index = 0; index < 512; index += 1) await file.writeFile(block);
+      } finally {
+        await file.close();
+      }
+      let responsivenessChecked = false;
+      const sink = new DiskDownloadDestination(path.join(cwd, "large-received"), async () => {
+        if (!responsivenessChecked) {
+          await ctx.client.ping({ timeoutMs: 2_000 });
+          responsivenessChecked = true;
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 1));
+      });
+      await ctx.client.downloadFile({ cwd, path: "large.bin", sink });
+      await sink.commit();
+      expect((await stat(sink.path)).size).toBe(128 * 1024 * 1024);
+      expect(await fileSha256(sink.path)).toBe(await fileSha256(source));
+      expect(sink.peakPendingBytes).toBe(256 * 1024);
+      expect(responsivenessChecked).toBe(true);
+      await recordDownloadProof({
+        label: "direct-128MiB",
+        sourcePath: source,
+        destination: sink,
+        transport: "direct-stream",
+        checks: { rpcWhileWritePending: responsivenessChecked },
+      });
+    }, 120_000);
+
+    test("HTTP streams 128 MiB with bounded pending writes and hash proof", async () => {
+      const cwd = tmpCwd();
+      const source = path.join(cwd, "http-large.bin");
+      const handle = await open(source, "wx");
+      try {
+        const block = Buffer.alloc(256 * 1024, 53);
+        for (let index = 0; index < 512; index++) await handle.writeFile(block);
+      } finally {
+        await handle.close();
+      }
+      let responsive = false;
+      const sink = new DiskDownloadDestination(path.join(cwd, "http-large.received"), async () => {
+        if (!responsive) {
+          await ctx.client.ping({ timeoutMs: 2000 });
+          responsive = true;
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 1));
+      });
+      const { url, metadata } = await requestHttpDownload(ctx, cwd, "http-large.bin");
+      const response = await fetch(url, { redirect: "error" });
+      expect(response.status).toBe(200);
+      await sink.begin(metadata);
+      try {
+        await writeHttpBody(response, sink);
+        await sink.commit();
+      } finally {
+        await sink.abort();
+      }
+      expect(sink.written).toBe(128 * 1024 * 1024);
+      expect(sink.peakPendingBytes).toBeLessThanOrEqual(1024 * 1024);
+      expect(await fileSha256(sink.path)).toBe(await fileSha256(source));
+      expect(responsive).toBe(true);
+      await recordDownloadProof({
+        label: "http-128MiB",
+        sourcePath: source,
+        destination: sink,
+        transport: "http",
+        checks: { rpcWhileWritePending: responsive },
+      });
+      await expectDownloadClosed(source);
+    }, 120000);
+
+    test("SDK rejects an expected revision after a source rewrite", async () => {
+      const cwd = tmpCwd();
+      const name = "commit.bin";
+      const source = path.join(cwd, name);
+      const firstSink = new DiskDownloadDestination(path.join(cwd, "first.received"));
+      const staleSink = new DiskDownloadDestination(path.join(cwd, "stale.received"));
+      try {
+        writeFileSync(source, "revision one");
+        const metadata = await ctx.client.downloadFile({ cwd, path: name, sink: firstSink });
+        expect(metadata.revision).toBeTruthy();
+        await firstSink.commit();
+        writeFileSync(source, "revision two");
+        await expect(
+          ctx.client.downloadFile({
+            cwd,
+            path: name,
+            expectedRevision: metadata.revision,
+            sink: staleSink,
+          }),
+        ).rejects.toThrow(/File changed/i);
+        await expect(stat(staleSink.path)).rejects.toMatchObject({ code: "ENOENT" });
+        await expect(stat(staleSink.partialPath)).rejects.toMatchObject({ code: "ENOENT" });
+        await expectDownloadClosed(source);
+      } finally {
+        await firstSink.abort();
+        await staleSink.abort();
+      }
+    });
+
+    test("cancellation removes its partial file and permits an immediate new download", async () => {
+      const cwd = tmpCwd();
+      writeFileSync(path.join(cwd, "cancel.bin"), Buffer.alloc(512 * 1024, 17));
+      const controller = new AbortController();
+      const sink = new DiskDownloadDestination(path.join(cwd, "cancel-received"));
+      const download = ctx.client.downloadFile({
+        cwd,
+        path: "cancel.bin",
+        sink,
+        signal: controller.signal,
+        onProgress: (written) => {
+          if (written > 0) controller.abort();
+        },
+      });
+      await expect(download).rejects.toThrow("Download cancelled");
+      await expect(stat(sink.partialPath)).rejects.toMatchObject({ code: "ENOENT" });
+      const next = new DiskDownloadDestination(path.join(cwd, "next"));
+      await ctx.client.downloadFile({ cwd, path: "cancel.bin", sink: next });
+      await next.commit();
+      expect(await fileSha256(next.path)).toBe(await fileSha256(path.join(cwd, "cancel.bin")));
+    });
+
+    test("a changed source cannot complete or leave a partial download", async () => {
+      const cwd = tmpCwd();
+      const source = path.join(cwd, "changing.bin");
+      writeFileSync(source, Buffer.alloc(512 * 1024, 23));
+      let changed = false;
+      const sink = new DiskDownloadDestination(path.join(cwd, "changing-received"), async () => {
+        if (!changed) {
+          changed = true;
+          await truncate(source, 0);
+        }
+      });
+      await expect(ctx.client.downloadFile({ cwd, path: "changing.bin", sink })).rejects.toThrow(
+        "File changed during transfer",
+      );
+      await expect(stat(sink.partialPath)).rejects.toMatchObject({ code: "ENOENT" });
+      await ctx.client.ping({ timeoutMs: 2_000 });
+    });
+
+    test("closing the physical connection removes a pending partial file", async () => {
+      const cwd = tmpCwd();
+      writeFileSync(path.join(cwd, "disconnect.bin"), Buffer.alloc(512 * 1024, 31));
+      let stopped = false;
+      const sink = new DiskDownloadDestination(path.join(cwd, "disconnected"), async () => {
+        if (!stopped) {
+          stopped = true;
+          await ctx.client.close();
+        }
+      });
+      await expect(ctx.client.downloadFile({ cwd, path: "disconnect.bin", sink })).rejects.toThrow(
+        "Download connection closed",
+      );
+      await expect(stat(sink.partialPath)).rejects.toMatchObject({ code: "ENOENT" });
+    });
+
+    test.skipIf(process.platform !== "linux")(
+      "HTTP destination failure releases the source and keeps the daemon connected",
+      async () => {
+        const cwd = tmpCwd();
+        const name = "full-http.bin";
+        const source = path.join(cwd, name);
+        const full = await open("/dev/full", "w");
+        try {
+          writeFileSync(source, new Uint8Array([1, 2, 3]));
+          const { url } = await requestHttpDownload(ctx, cwd, name);
+          const response = await fetch(url, { redirect: "error" });
+          expect(response.status).toBe(200);
+          await expect(writeHttpBody(response, full)).rejects.toThrow(/ENOSPC|no space/i);
+          await expectDownloadClosed(source);
+          await ctx.client.ping({ timeoutMs: 2_000 });
+        } finally {
+          await full.close();
+        }
+      },
+    );
+
+    test.skipIf(process.platform !== "linux")(
+      "real ENOSPC failure cancels transfer without closing the shared connection",
+      async () => {
+        const cwd = tmpCwd();
+        const full = await open("/dev/full", "w");
+        let closed = false;
+        try {
+          writeFileSync(path.join(cwd, "full.bin"), new Uint8Array([1, 2, 3]));
+          await expect(
+            ctx.client.downloadFile({
+              cwd,
+              path: "full.bin",
+              sink: {
+                begin: async () => {},
+                write: async (chunk) => {
+                  await full.write(chunk);
+                },
+                abort: async () => {
+                  await full.close();
+                  closed = true;
+                },
+              },
+            }),
+          ).rejects.toThrow(/ENOSPC|no space/i);
+          expect(closed).toBe(true);
+          await ctx.client.ping({ timeoutMs: 2_000 });
+        } finally {
+          if (!closed) await full.close();
+        }
+      },
+    );
   });
 
   describe("file download tokens", () => {

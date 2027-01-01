@@ -186,6 +186,8 @@ export type AgentStreamEvent =
       currentModeId: string | null;
       availableModes: AgentMode[];
     }
+  /** Runtime presentation/persistence changed without changing the accepted option values. */
+  | { type: "controls_changed"; provider: AgentProvider; runtimeInfo: AgentRuntimeInfo }
   | { type: "model_changed"; provider: AgentProvider; runtimeInfo: AgentRuntimeInfo }
   | {
       type: "thinking_option_changed";
@@ -858,6 +860,11 @@ export interface AgentClient {
    * natively for the ones nobody set.
    */
   listControls?(config: AgentSessionConfig): Promise<AgentDraftControls>;
+  /**
+   * Options a new session starts with. Providers whose CLI remembers choices resolve
+   * model defaults here so both launch and persisted config match the creation form.
+   */
+  resolveCreateProviderOptions?(config: AgentSessionConfig): Promise<ProviderOptions | undefined>;
   /** Effective options: provider defaults from `config.json` deep-merged with the agent's own. */
   effectiveOptions?(own: ProviderOptions | undefined): ProviderOptions;
   /**

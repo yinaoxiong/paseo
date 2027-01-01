@@ -101,7 +101,163 @@ function uploadFrame(args: Parameters<typeof encodeFileTransferFrame>[0]): FileT
   return frame;
 }
 
+function uploadFrameBytes(bytes: Uint8Array): FileTransferFrame {
+  const frame = decodeFileTransferFrame(bytes);
+  if (!frame) throw new Error("Expected a valid file frame");
+  return frame;
+}
+
 describe("WorkspaceFilesSession", () => {
+  test("download waits for durable-write acknowledgements and rejects a sibling socket", async () => {
+    const cwd = makeDir("workspace-download-flow-");
+    writeFileSync(join(cwd, "report.txt"), "durable bytes");
+    const { subsystem, emitted, binary } = makeSubsystem({ hasBinaryChannel: true });
+    const source = {};
+    const download = subsystem.handleDownloadRequest(
+      { type: "fs.download.request", cwd, path: "report.txt", requestId: "download-1" },
+      source,
+    );
+    await expect.poll(() => binary.length).toBe(1);
+    expect(uploadFrameBytes(binary[0]).opcode).toBe(FileTransferOpcode.FileBegin);
+    await subsystem.handleDownloadAckRequest(
+      {
+        type: "fs.download.ack.request",
+        transferId: "download-1",
+        bytesWritten: 0,
+        requestId: "sibling",
+      },
+      {},
+    );
+    expect(binary).toHaveLength(1);
+    expect(emitted.at(-1)).toEqual({
+      type: "fs.download.ack.response",
+      payload: { requestId: "sibling", error: "Download is not owned by this connection" },
+    });
+    await subsystem.handleDownloadAckRequest(
+      {
+        type: "fs.download.ack.request",
+        transferId: "download-1",
+        bytesWritten: 0,
+        requestId: "ready",
+      },
+      source,
+    );
+    await expect.poll(() => binary.length).toBe(2);
+    const chunk = uploadFrameBytes(binary[1]);
+    expect(new TextDecoder().decode(chunk.payload)).toBe("durable bytes");
+    expect(binary).toHaveLength(2);
+    await subsystem.handleDownloadAckRequest(
+      {
+        type: "fs.download.ack.request",
+        transferId: "download-1",
+        bytesWritten: 13,
+        requestId: "written",
+      },
+      source,
+    );
+    await download;
+    expect(binary.map((frame) => uploadFrameBytes(frame).opcode)).toEqual([
+      FileTransferOpcode.FileBegin,
+      FileTransferOpcode.FileChunk,
+      FileTransferOpcode.FileEnd,
+    ]);
+    expect(emitted.at(-1)).toEqual({
+      type: "fs.download.response",
+      payload: { requestId: "download-1", error: null },
+    });
+  });
+
+  test("download cancellation releases the owned slot and never emits a success end", async () => {
+    const cwd = makeDir("workspace-download-cancel-");
+    writeFileSync(join(cwd, "cancel.txt"), "not written");
+    const { subsystem, emitted, binary } = makeSubsystem({ hasBinaryChannel: true });
+    const source = {};
+    const request = {
+      type: "fs.download.request" as const,
+      cwd,
+      path: "cancel.txt",
+      requestId: "cancel-1",
+    };
+    const download = subsystem.handleDownloadRequest(request, source);
+    await expect.poll(() => binary.length).toBe(1);
+    await subsystem.handleDownloadCancelRequest(
+      { type: "fs.download.cancel.request", transferId: "cancel-1", requestId: "stop" },
+      source,
+    );
+    await download;
+    expect(binary).toHaveLength(1);
+    expect(emitted.at(-1)).toEqual({
+      type: "fs.download.response",
+      payload: { requestId: "cancel-1", error: "Download cancelled" },
+    });
+    const next = subsystem.handleDownloadRequest({ ...request, requestId: "cancel-2" }, source);
+    await expect.poll(() => binary.length).toBe(2);
+    subsystem.cancelDownloadsForSource(source);
+    await next;
+  });
+
+  test("download rejects a premature acknowledgement and preserves the other active slot", async () => {
+    const cwd = makeDir("workspace-download-ack-");
+    writeFileSync(join(cwd, "ack.txt"), "unchanged");
+    const { subsystem, emitted, binary } = makeSubsystem({ hasBinaryChannel: true });
+    const source = {};
+    const download = subsystem.handleDownloadRequest(
+      { type: "fs.download.request", cwd, path: "ack.txt", requestId: "ack-1" },
+      source,
+    );
+    await expect.poll(() => binary.length).toBe(1);
+    await subsystem.handleDownloadRequest(
+      { type: "fs.download.request", cwd, path: "ack.txt", requestId: "ack-2" },
+      source,
+    );
+    expect(emitted.at(-1)).toEqual({
+      type: "fs.download.response",
+      payload: { requestId: "ack-2", error: "A download is already active on this connection" },
+    });
+    await subsystem.handleDownloadAckRequest(
+      { type: "fs.download.ack.request", transferId: "ack-1", bytesWritten: 8, requestId: "ahead" },
+      source,
+    );
+    await download;
+    expect(binary).toHaveLength(1);
+    expect(emitted.at(-1)).toEqual({
+      type: "fs.download.response",
+      payload: { requestId: "ack-1", error: "Invalid download write acknowledgement" },
+    });
+  });
+
+  test("empty download still requires receiver readiness before its final frame", async () => {
+    const cwd = makeDir("workspace-download-empty-");
+    writeFileSync(join(cwd, "中文 空文件.txt"), "");
+    const { subsystem, emitted, binary } = makeSubsystem({ hasBinaryChannel: true });
+    const source = {};
+    const download = subsystem.handleDownloadRequest(
+      { type: "fs.download.request", cwd, path: "中文 空文件.txt", requestId: "empty" },
+      source,
+    );
+    await expect.poll(() => binary.length).toBe(1);
+    const begin = uploadFrameBytes(binary[0]);
+    if (begin.opcode !== FileTransferOpcode.FileBegin) throw new Error("Expected metadata");
+    expect(begin.metadata).toMatchObject({ size: 0, fileName: "中文 空文件.txt" });
+    await subsystem.handleDownloadAckRequest(
+      {
+        type: "fs.download.ack.request",
+        transferId: "empty",
+        bytesWritten: 0,
+        requestId: "ready-empty",
+      },
+      source,
+    );
+    await download;
+    expect(binary.map((frame) => uploadFrameBytes(frame).opcode)).toEqual([
+      FileTransferOpcode.FileBegin,
+      FileTransferOpcode.FileEnd,
+    ]);
+    expect(emitted.at(-1)).toEqual({
+      type: "fs.download.response",
+      payload: { requestId: "empty", error: null },
+    });
+  });
   test("creates an entry and emits the complete success response", async () => {
     const cwd = makeDir("workspace-files-create-");
     const { subsystem, emitted } = makeSubsystem();
