@@ -1,0 +1,546 @@
+name: Personal Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry-run builds and verifies all 4 platforms without secrets; publish runs protected release"
+        type: choice
+        required: true
+        default: "dry-run"
+        options:
+          - "dry-run"
+          - "publish"
+      revision:
+        description: "Personal revision number (1-999)"
+        type: string
+        required: true
+        default: "2"
+      upstream_version:
+        description: "Pinned upstream semver (e.g. 0.23.2)"
+        type: string
+        required: true
+        default: "0.23.2"
+      release_notes:
+        description: "Optional GitHub Release notes override (used only in publish mode)"
+        type: string
+        required: false
+        default: ""
+
+concurrency:
+  group: personal-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  ONNXRUNTIME_NODE_INSTALL: skip
+  NPM_CONFIG_AUDIT: "false"
+  NPM_CONFIG_FUND: "false"
+
+jobs:
+  # ============================================================================
+  # Phase 1: Unprivileged 4-platform builds & 3-OS npm verification (0 secrets)
+  # ============================================================================
+  preflight:
+    name: preflight & compliance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      mode: ${{ steps.validate.outputs.mode }}
+      revision: ${{ steps.validate.outputs.revision }}
+      upstream_version: ${{ steps.validate.outputs.upstream_version }}
+      npm_version: ${{ steps.validate.outputs.npm_version }}
+      native_version: ${{ steps.validate.outputs.native_version }}
+      tag: ${{ steps.validate.outputs.tag }}
+      source_sha: ${{ steps.validate.outputs.source_sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24.21.0"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: node scripts/npm-retry.mjs ci
+
+      - name: Validate release inputs and compliance
+        id: validate
+        env:
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_REVISION: ${{ inputs.revision }}
+          INPUT_UPSTREAM_VERSION: ${{ inputs.upstream_version }}
+          TARGET_REF: ${{ github.ref }}
+          TARGET_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          node - << 'NODE'
+          const assert = require("node:assert/strict");
+          const fs = require("node:fs");
+          const mode = process.env.INPUT_MODE;
+          const revision = process.env.INPUT_REVISION;
+          const upstream = process.env.INPUT_UPSTREAM_VERSION;
+          assert.ok(["dry-run", "publish"].includes(mode), `Invalid mode: ${mode}`);
+          assert.match(revision, /^[1-9][0-9]{0,2}$/, `Invalid revision: ${revision}`);
+          assert.match(upstream, /^\d+\.\d+\.\d+$/, `Invalid upstream_version: ${upstream}`);
+          const expectedNpm = `${upstream}-personal.${revision}`;
+          const rootPkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          assert.equal(rootPkg.version, expectedNpm, `Root package.json version ${rootPkg.version} != ${expectedNpm}`);
+          if (mode === "publish") {
+            assert.equal(process.env.TARGET_REF, "refs/heads/personal/stable", "Publish requires personal/stable");
+            assert.equal(process.env.TARGET_REPO, "yinaoxiong/paseo", "Publish requires yinaoxiong/paseo");
+          }
+          const lines = [
+            `mode=${mode}`,
+            `revision=${revision}`,
+            `upstream_version=${upstream}`,
+            `npm_version=${expectedNpm}`,
+            `native_version=${upstream}+personal.${revision}`,
+            `tag=personal/v${upstream}-r${revision}`,
+            `source_sha=${process.env.TARGET_SHA}`,
+          ];
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, lines.join("\n") + "\n");
+          NODE
+          node scripts/personal/history-audit.mjs
+          node -e 'import("./scripts/personal/trusted-source.mjs").then((m) => m.assertTrustedPersonalSource(process.env.TARGET_SHA))'
+          node scripts/personal/verify-private-wiring.mjs
+          npm run test:scripts
+          node --test scripts/ci-workflow.test.mjs
+
+  build-npm:
+    name: build npm packages (ubuntu-24.04)
+    needs: [preflight]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      manifest_sha256: ${{ steps.pack.outputs.manifest_sha256 }}
+      run_id: ${{ steps.pack.outputs.run_id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24.21.0"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: node scripts/npm-retry.mjs ci
+
+      - name: Build 5 universal npm packages
+        id: pack
+        env:
+          REVISION: ${{ needs.preflight.outputs.revision }}
+          OUT_DIR: ${{ runner.temp }}/npm-out
+        run: |
+          set -euo pipefail
+          node scripts/personal/build-npm.mjs --revision "$REVISION" --output-dir "$OUT_DIR"
+          SHA="$(sha256sum "$OUT_DIR/manifest-npm.json" | awk '{print $1}')"
+          echo "manifest_sha256=$SHA" >> "$GITHUB_OUTPUT"
+          echo "run_id=${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload npm tarballs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: npm-tarballs
+          path: ${{ runner.temp }}/npm-out
+          if-no-files-found: error
+          retention-days: 7
+
+  verify-npm:
+    name: verify npm cold install (${{ matrix.os }})
+    needs: [preflight, build-npm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - windows-latest
+          - macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24.21.0"
+
+      - name: Download npm tarballs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: npm-tarballs
+          path: ${{ runner.temp }}/npm-in
+
+      - name: Cold-install and smoke-test npm packages
+        shell: bash
+        env:
+          PASEO_NPM_CANDIDATE_MANIFEST_SHA256: ${{ needs.build-npm.outputs.manifest_sha256 }}
+          PASEO_NPM_CANDIDATE_RUN_ID: ${{ needs.build-npm.outputs.run_id }}
+          IN_DIR: ${{ runner.temp }}/npm-in
+          REPORT_FILE: ${{ runner.temp }}/npm-verify-${{ matrix.os }}.json
+        run: node scripts/personal/validate-npm.mjs "$IN_DIR" "$REPORT_FILE"
+
+      - name: Upload npm verification receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: npm-verify-${{ matrix.os }}
+          path: ${{ runner.temp }}/npm-verify-${{ matrix.os }}.json
+          if-no-files-found: error
+          retention-days: 7
+
+  build-desktop-windows:
+    name: build desktop windows-x64 (windows-latest)
+    needs: [preflight]
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24.21.0"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: node scripts/npm-retry.mjs ci
+
+      - name: Build Windows NSIS installer and Scoop ZIP
+        shell: bash
+        env:
+          REVISION: ${{ needs.preflight.outputs.revision }}
+          OUT_DIR: ${{ runner.temp }}/desktop-win
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: node scripts/personal/build-desktop-cloud.mjs --platform windows --revision "$REVISION" --output-dir "$OUT_DIR"
+
+      - name: Upload Windows desktop artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-windows-x64
+          path: ${{ runner.temp }}/desktop-win
+          if-no-files-found: error
+          retention-days: 7
+
+  build-desktop-macos:
+    name: build desktop macos-arm64 (macos-latest)
+    needs: [preflight]
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24.21.0"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: node scripts/npm-retry.mjs ci
+
+      - name: Build and natively ad-hoc codesign macOS arm64 bundle
+        env:
+          REVISION: ${{ needs.preflight.outputs.revision }}
+          OUT_DIR: ${{ runner.temp }}/desktop-mac
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: node scripts/personal/build-desktop-cloud.mjs --platform macos --revision "$REVISION" --output-dir "$OUT_DIR"
+
+      - name: Upload macOS desktop artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-macos-arm64
+          path: ${{ runner.temp }}/desktop-mac
+          if-no-files-found: error
+          retention-days: 7
+
+  build-android-unsigned:
+    name: build android arm64 unsigned (ubuntu-24.04)
+    needs: [preflight]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24.21.0"
+          cache: "npm"
+
+      - name: Install dependencies (ignore-scripts + repo postinstall)
+        run: |
+          node scripts/npm-retry.mjs ci --ignore-scripts
+          npm run postinstall
+
+      - name: Build and verify unsigned Android arm64 APK
+        env:
+          REVISION: ${{ needs.preflight.outputs.revision }}
+          OUT_DIR: ${{ runner.temp }}/android-out
+        run: node scripts/personal/build-android-cloud.mjs build --revision "$REVISION" --output-dir "$OUT_DIR"
+
+      - name: Upload unsigned Android APK artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android-arm64-unsigned
+          path: ${{ runner.temp }}/android-out
+          if-no-files-found: error
+          retention-days: 7
+
+  summary-dry-run:
+    name: summarize phase 1 artifacts
+    needs:
+      - preflight
+      - build-npm
+      - verify-npm
+      - build-desktop-windows
+      - build-desktop-macos
+      - build-android-unsigned
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: ${{ runner.temp }}/phase1
+
+      - name: Verify manifests and write dry-run summary
+        env:
+          PHASE1_DIR: ${{ runner.temp }}/phase1
+          SUMMARY_DIR: ${{ runner.temp }}/summary-out
+          EXPECTED_SHA: ${{ needs.preflight.outputs.source_sha }}
+          MODE: ${{ needs.preflight.outputs.mode }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          NPM_VERSION: ${{ needs.preflight.outputs.npm_version }}
+          NATIVE_VERSION: ${{ needs.preflight.outputs.native_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$SUMMARY_DIR"
+          node - << 'NODE'
+          const assert = require("node:assert/strict");
+          const crypto = require("node:crypto");
+          const fs = require("node:fs");
+          const path = require("node:path");
+
+          const root = process.env.PHASE1_DIR;
+          const outDir = process.env.SUMMARY_DIR;
+          const expectedSha = process.env.EXPECTED_SHA;
+
+          const manifests = [
+            "npm-tarballs/manifest-npm.json",
+            "desktop-windows-x64/manifest-windows-x64.json",
+            "desktop-macos-arm64/manifest-macos-arm64-adhoc.json",
+            "android-arm64-unsigned/manifest-android-arm64.json",
+          ];
+          const rows = [];
+          const sums = [];
+
+          for (const rel of manifests) {
+            const full = path.join(root, rel);
+            const data = JSON.parse(fs.readFileSync(full, "utf8"));
+            assert.equal(data.sourceSha, expectedSha, `sourceSha mismatch in ${rel}`);
+            const dir = path.dirname(full);
+            for (const asset of data.assets ?? []) {
+              const assetFile = path.join(dir, asset.name);
+              const bytes = fs.readFileSync(assetFile);
+              const actual = crypto.createHash("sha256").update(bytes).digest("hex");
+              assert.equal(actual, asset.sha256, `SHA-256 mismatch for ${asset.name}`);
+              assert.equal(bytes.length, asset.bytes, `Byte size mismatch for ${asset.name}`);
+              rows.push({ file: asset.name, bytes: asset.bytes, sha256: asset.sha256 });
+              sums.push(`${asset.sha256}  ${asset.name}`);
+            }
+          }
+
+          const npmVerifies = [];
+          for (const osName of ["ubuntu-24.04", "windows-latest", "macos-latest"]) {
+            const file = path.join(root, `npm-verify-${osName}`, `npm-verify-${osName}.json`);
+            const report = JSON.parse(fs.readFileSync(file, "utf8"));
+            assert.equal(report.sourceSha, expectedSha, `npm verify SHA mismatch on ${osName}`);
+            assert.equal(report.registryCleanup, "passed", `registry cleanup failed on ${osName}`);
+            npmVerifies.push({ os: osName, platform: report.platform, arch: report.arch, node: report.nodeVersion });
+          }
+
+          fs.writeFileSync(path.join(outDir, "SHA256SUMS-preview.txt"), sums.join("\n") + "\n");
+          const summaryJson = {
+            mode: process.env.MODE,
+            tag: process.env.TAG,
+            sourceSha: expectedSha,
+            npmVersion: process.env.NPM_VERSION,
+            nativeVersion: process.env.NATIVE_VERSION,
+            npmVerifications: npmVerifies,
+            assets: rows,
+          };
+          fs.writeFileSync(path.join(outDir, "summary.json"), JSON.stringify(summaryJson, null, 2) + "\n");
+
+          const md = [
+            `# Personal Release Phase 1 Summary (${process.env.MODE})`,
+            "",
+            `- **Tag**: \`${process.env.TAG}\``,
+            `- **Source SHA**: \`${expectedSha}\``,
+            `- **npm version**: \`${process.env.NPM_VERSION}\``,
+            `- **Desktop / Android version**: \`${process.env.NATIVE_VERSION}\``,
+            "",
+            "## 3-OS npm Cold-Install Verification",
+            "",
+            "| Runner | Platform | Arch | Node |",
+            "|---|---|---|---|",
+            ...npmVerifies.map((v) => `| \`${v.os}\` | \`${v.platform}\` | \`${v.arch}\` | \`${v.node}\` |`),
+            "",
+            "## Verified Phase 1 Assets",
+            "",
+            "| File | Bytes | SHA-256 |",
+            "|---|---:|---|",
+            ...rows.map((r) => `| \`${r.file}\` | ${r.bytes} | \`${r.sha256}\` |`),
+          ].join("\n") + "\n";
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
+          NODE
+
+      - name: Upload dry-run summary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dry-run-summary
+          path: ${{ runner.temp }}/summary-out
+          if-no-files-found: error
+          retention-days: 7
+
+  # ============================================================================
+  # Phase 2: Protected publish gate (Environment personal-release + Approval)
+  # ============================================================================
+  publish:
+    name: protected publish (sign android, npm OIDC, GitHub Release, Scoop PR)
+    needs: [preflight, summary-dry-run]
+    if: ${{ inputs.mode == 'publish' && github.ref == 'refs/heads/personal/stable' && github.repository == 'yinaoxiong/paseo' }}
+    environment: personal-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24.21.0"
+          registry-url: "https://registry.npmjs.org/"
+
+      - name: Download Phase 1 artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: ${{ runner.temp }}/publish-in
+
+      - name: Sign Android arm64 APK and verify certificate fingerprint
+        env:
+          IN_DIR: ${{ runner.temp }}/publish-in
+          RELEASE_DIR: ${{ runner.temp }}/release-assets
+          KEYSTORE_PATH: ${{ runner.temp }}/personal-android.p12
+          NATIVE_VERSION: ${{ needs.preflight.outputs.native_version }}
+          PASEO_ANDROID_KEYSTORE_B64: ${{ secrets.PASEO_ANDROID_KEYSTORE_B64 }}
+          PASEO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.PASEO_ANDROID_KEYSTORE_PASSWORD }}
+          PASEO_ANDROID_KEY_PASSWORD: ${{ secrets.PASEO_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$PASEO_ANDROID_KEYSTORE_B64"
+          test -n "$PASEO_ANDROID_KEYSTORE_PASSWORD"
+          mkdir -p "$RELEASE_DIR"
+          umask 077
+          printf '%s' "$PASEO_ANDROID_KEYSTORE_B64" | base64 -d > "$KEYSTORE_PATH"
+          chmod 0600 "$KEYSTORE_PATH"
+          KEY_PASS_VAR="PASEO_ANDROID_KEYSTORE_PASSWORD"
+          if [ -n "${PASEO_ANDROID_KEY_PASSWORD:-}" ]; then
+            KEY_PASS_VAR="PASEO_ANDROID_KEY_PASSWORD"
+          fi
+          node scripts/personal/build-android-cloud.mjs sign \
+            --input "$IN_DIR/android-arm64-unsigned/paseo-personal-${NATIVE_VERSION}-android-arm64-unsigned.apk" \
+            --output "$RELEASE_DIR/paseo-personal-${NATIVE_VERSION}-android-arm64.apk" \
+            --keystore "$KEYSTORE_PATH" \
+            --password-env PASEO_ANDROID_KEYSTORE_PASSWORD \
+            --key-password-env "$KEY_PASS_VAR"
+
+      - name: Remove temporary Android keystore
+        if: always()
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/personal-android.p12
+        run: rm -f "$KEYSTORE_PATH"
+
+      - name: Publish 5 npm packages via OIDC and promote latest
+        env:
+          IN_DIR: ${{ runner.temp }}/publish-in/npm-tarballs
+          NPM_VERSION: ${{ needs.preflight.outputs.npm_version }}
+        run: |
+          set -euo pipefail
+          for pkg in protocol client plugin server cli; do
+            tgz="$IN_DIR/yinaoxiong-paseo-${pkg}-${NPM_VERSION}.tgz"
+            test -f "$tgz"
+            npm publish "$tgz" --provenance --access public --tag personal
+          done
+          for pkg in protocol client plugin server cli; do
+            npm dist-tag add "@yinaoxiong/paseo-${pkg}@${NPM_VERSION}" latest
+          done
+
+      - name: Assemble final release assets and create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IN_DIR: ${{ runner.temp }}/publish-in
+          RELEASE_DIR: ${{ runner.temp }}/release-assets
+          TAG: ${{ needs.preflight.outputs.tag }}
+          SOURCE_SHA: ${{ needs.preflight.outputs.source_sha }}
+          NPM_VERSION: ${{ needs.preflight.outputs.npm_version }}
+          NATIVE_VERSION: ${{ needs.preflight.outputs.native_version }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          cp "$IN_DIR"/npm-tarballs/*.tgz "$IN_DIR"/npm-tarballs/manifest-npm.json "$RELEASE_DIR/"
+          cp "$IN_DIR"/desktop-windows-x64/Paseo-Setup-*.exe "$IN_DIR"/desktop-windows-x64/Paseo-*.zip "$IN_DIR"/desktop-windows-x64/manifest-windows-x64.json "$RELEASE_DIR/"
+          cp "$IN_DIR"/desktop-macos-arm64/Paseo-*.tar.gz "$IN_DIR"/desktop-macos-arm64/Paseo-*.tar.gz.sha256 "$IN_DIR"/desktop-macos-arm64/manifest-macos-arm64-adhoc.json "$RELEASE_DIR/"
+          (cd "$RELEASE_DIR" && sha256sum * > SHA256SUMS)
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          if [ -n "$RELEASE_NOTES" ]; then
+            printf '%s\n' "$RELEASE_NOTES" > "$NOTES_FILE"
+          else
+            printf 'Personal release %s (source %s, npm %s, desktop/android %s).\n' "$TAG" "$SOURCE_SHA" "$NPM_VERSION" "$NATIVE_VERSION" > "$NOTES_FILE"
+          fi
+          gh release create "$TAG" "$RELEASE_DIR"/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "$SOURCE_SHA" \
+            --title "Paseo ${TAG}" \
+            --notes-file "$NOTES_FILE" \
+            --latest
+
+      - name: Create single-file Scoop PR (no auto-merge)
+        if: ${{ secrets.SCOOP_BUCKET_TOKEN != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+          RELEASE_DIR: ${{ runner.temp }}/release-assets
+          TAG: ${{ needs.preflight.outputs.tag }}
+          NATIVE_VERSION: ${{ needs.preflight.outputs.native_version }}
+        run: |
+          set -euo pipefail
+          ZIP_NAME="Paseo-${NATIVE_VERSION}-windows-x64.zip"
+          ZIP_SHA="$(sha256sum "$RELEASE_DIR/$ZIP_NAME" | awk '{print $1}')"
+          node scripts/personal/scoop-pr.mjs \
+            --version "$NATIVE_VERSION" \
+            --tag "$TAG" \
+            --zip-name "$ZIP_NAME" \
+            --zip-sha256 "$ZIP_SHA"

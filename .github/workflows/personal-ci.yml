@@ -1,0 +1,239 @@
+name: Personal CI
+
+on:
+  push:
+    branches:
+      - personal/stable
+      - "candidate/**"
+  pull_request:
+    branches:
+      - personal/stable
+  workflow_dispatch:
+
+concurrency:
+  group: personal-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/personal/stable' }}
+
+permissions:
+  contents: read
+
+env:
+  ONNXRUNTIME_NODE_INSTALL: skip
+  NPM_CONFIG_AUDIT: "false"
+  NPM_CONFIG_FUND: "false"
+  PASEO_LOCAL_SPEECH_AUTO_DOWNLOAD: "0"
+  PASEO_DICTATION_ENABLED: "0"
+  PASEO_VOICE_MODE_ENABLED: "0"
+
+jobs:
+  compliance:
+    name: compliance & typecheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24.21.0"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: node scripts/npm-retry.mjs ci
+
+      - name: Audit personal history and trusted source
+        run: |
+          node scripts/personal/history-audit.mjs
+          HEAD_SHA="$(git rev-parse HEAD)" node -e 'import("./scripts/personal/trusted-source.mjs").then((m) => m.assertTrustedPersonalSource(process.env.HEAD_SHA))'
+          node scripts/personal/verify-private-wiring.mjs
+
+      - name: Run personal script and workflow tests
+        run: |
+          npm run test:scripts
+          node --test scripts/ci-workflow.test.mjs
+
+      - name: Format and lint
+        run: |
+          npm run format:check
+          npm run lint
+
+      - name: Build shared dependencies and typecheck workspaces
+        run: |
+          npm run build:app-deps
+          npm run typecheck --workspace=@getpaseo/protocol
+          npm run typecheck --workspace=@getpaseo/client
+          npm run typecheck --workspace=@getpaseo/plugin
+          npm run typecheck --workspace=@getpaseo/server
+          npm run typecheck --workspace=@getpaseo/cli
+          npm run typecheck --workspace=@getpaseo/desktop
+          npm run typecheck --workspace=@getpaseo/app
+
+  server-tests-linux:
+    name: server & sdk tests (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24.21.0"
+          cache: "npm"
+
+      - name: Fetch origin/main for worktree tests
+        run: git fetch --no-tags origin main:refs/remotes/origin/main
+
+      - name: Install server stack dependencies
+        run: >-
+          node scripts/npm-retry.mjs ci --include-workspace-root
+          --workspace=@getpaseo/protocol
+          --workspace=@getpaseo/client
+          --workspace=@getpaseo/plugin
+          --workspace=@getpaseo/builtin-plugins
+          --workspace=@getpaseo/server
+          --workspace=@getpaseo/cli
+
+      - name: Build server dependencies
+        run: npm run build:server-deps
+
+      - name: Run protocol, client, plugin, builtin-plugins, cli unit, and server unit tests
+        run: |
+          npm test --workspace=@getpaseo/protocol
+          npm test --workspace=@getpaseo/client
+          npm test --workspace=@getpaseo/plugin
+          npm test --workspace=@getpaseo/builtin-plugins
+          npm run test:unit --workspace=@getpaseo/cli
+          npm run test:unit --workspace=@getpaseo/server
+
+  server-tests-windows:
+    name: server & acp tests (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24.21.0"
+          cache: "npm"
+
+      - name: Fetch origin/main for worktree tests
+        run: git fetch --no-tags origin main:refs/remotes/origin/main
+
+      - name: Install server stack dependencies
+        run: >-
+          node scripts/npm-retry.mjs ci --include-workspace-root
+          --workspace=@getpaseo/protocol
+          --workspace=@getpaseo/client
+          --workspace=@getpaseo/plugin
+          --workspace=@getpaseo/builtin-plugins
+          --workspace=@getpaseo/server
+          --workspace=@getpaseo/cli
+
+      - name: Build server dependencies
+        run: npm run build:server-deps
+
+      - name: Run Windows plugin, builtin-plugins, cli unit, and server unit tests
+        shell: pwsh
+        run: |
+          npm test --workspace=@getpaseo/plugin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test --workspace=@getpaseo/builtin-plugins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run test:unit --workspace=@getpaseo/cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run test:unit --workspace=@getpaseo/server
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  desktop-tests:
+    name: desktop tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - windows-latest
+          - macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24.21.0"
+          cache: "npm"
+
+      - name: Install desktop dependencies
+        run: node scripts/npm-retry.mjs ci
+
+      - name: Build server stack
+        run: npm run build:server
+
+      - name: Run desktop unit tests
+        run: npm run test --workspace=@getpaseo/desktop
+
+  app-unit:
+    name: app unit tests (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24.21.0"
+          cache: "npm"
+
+      - name: Install Boost headers for regex parity tests
+        run: sudo apt-get update && sudo apt-get install -y libboost-dev
+
+      - name: Install dependencies
+        run: node scripts/npm-retry.mjs ci
+
+      - name: Build app dependencies
+        run: npm run build:app-deps
+
+      - name: Run app unit tests
+        working-directory: packages/app
+        run: node ./scripts/run-tests.mjs --project unit
+
+  app-browser:
+    name: app browser tests (shard ${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - "1/2"
+          - "2/2"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24.21.0"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: node scripts/npm-retry.mjs ci
+
+      - name: Build app dependencies
+        run: npm run build:app-deps
+
+      - name: Install Playwright Chromium
+        run: npx --workspace=@getpaseo/app playwright install --with-deps chromium
+
+      - name: Run app browser tests
+        working-directory: packages/app
+        env:
+          BROWSER_SHARD: ${{ matrix.shard }}
+        run: node ./scripts/run-tests.mjs --project browser --shard="$BROWSER_SHARD"

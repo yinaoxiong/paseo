@@ -1746,3 +1746,83 @@ test("Nightly iOS passes nightly.json via workflow artifact under least-privileg
     }
   }
 });
+
+test("personal-ci.yml stays read-only, secret-free, pinned to Node 24.21.0, and uses fetch-depth: 0 for compliance", () => {
+  const workflowPath = new URL(".github/workflows/personal-ci.yml", repoRoot);
+  const raw = readFileSync(workflowPath, "utf8");
+  const parsed = parseYaml(raw);
+  assert.deepEqual(parsed.permissions, { contents: "read" });
+  assert.equal(parsed.env.ONNXRUNTIME_NODE_INSTALL, "skip");
+  assert.doesNotMatch(raw, /\bsecrets\./);
+  assert.doesNotMatch(raw, /id-token:\s*write/);
+  assert.doesNotMatch(raw, /contents:\s*write/);
+  const complianceCheckout = parsed.jobs.compliance.steps.find((s) =>
+    String(s.uses ?? "").startsWith("actions/checkout@"),
+  );
+  assert.equal(complianceCheckout?.with?.["fetch-depth"], 0);
+  const appUnitStep = parsed.jobs["app-unit"].steps.find((s) =>
+    String(s.run ?? "").includes("run-tests.mjs"),
+  );
+  assert.equal(appUnitStep?.["working-directory"], "packages/app");
+  assert.match(appUnitStep?.run ?? "", /--project unit/);
+  const appBrowserStep = parsed.jobs["app-browser"].steps.find((s) =>
+    String(s.run ?? "").includes("run-tests.mjs"),
+  );
+  assert.equal(appBrowserStep?.["working-directory"], "packages/app");
+  assert.match(appBrowserStep?.run ?? "", /--project browser --shard=/);
+});
+
+test("personal-release.yml isolates unprivileged Phase 1 builds from protected Phase 2 publish", () => {
+  const workflowPath = new URL(".github/workflows/personal-release.yml", repoRoot);
+  const raw = readFileSync(workflowPath, "utf8");
+  const parsed = parseYaml(raw);
+  assert.deepEqual(Object.keys(parsed.on), ["workflow_dispatch"]);
+  assert.equal(parsed.on.workflow_dispatch.inputs.mode.default, "dry-run");
+  assert.deepEqual(parsed.permissions, { contents: "read" });
+  assert.equal(parsed.env.ONNXRUNTIME_NODE_INSTALL, "skip");
+
+  const phase1Jobs = [
+    "preflight",
+    "build-npm",
+    "verify-npm",
+    "build-desktop-windows",
+    "build-desktop-macos",
+    "build-android-unsigned",
+    "summary-dry-run",
+  ];
+  for (const jobId of phase1Jobs) {
+    const job = parsed.jobs[jobId];
+    assert.ok(job, `Missing Phase 1 job: ${jobId}`);
+    assert.equal(job.environment, undefined, `${jobId} must not declare an environment`);
+    assert.equal(job.permissions, undefined, `${jobId} must inherit top-level contents: read`);
+    const jobText = JSON.stringify(job);
+    assert.doesNotMatch(jobText, /\bsecrets\./, `${jobId} must not reference secrets`);
+    for (const step of job.steps ?? []) {
+      if (typeof step.run === "string") {
+        assert.doesNotMatch(
+          step.run,
+          /\$\{\{\s*inputs\./,
+          `${jobId} step "${step.name}" must pass inputs via env rather than shell interpolation`,
+        );
+      }
+    }
+  }
+
+  const publish = parsed.jobs.publish;
+  assert.ok(publish, "Missing Phase 2 publish job");
+  assert.equal(publish.environment, "personal-release");
+  assert.deepEqual(publish.permissions, { contents: "write", "id-token": "write" });
+  assert.ok(
+    Array.isArray(publish.needs) && publish.needs.includes("summary-dry-run"),
+    "publish must depend on summary-dry-run",
+  );
+  assert.match(String(publish.if ?? ""), /inputs\.mode == 'publish'/);
+  assert.match(String(publish.if ?? ""), /github\.ref == 'refs\/heads\/personal\/stable'/);
+  assert.match(String(publish.if ?? ""), /github\.repository == 'yinaoxiong\/paseo'/);
+  for (const step of publish.steps ?? []) {
+    if (typeof step.run === "string") {
+      assert.doesNotMatch(step.run, /\$\{\{\s*inputs\./);
+      assert.doesNotMatch(step.run, /gh pr merge|--auto/);
+    }
+  }
+});
