@@ -184,10 +184,10 @@ jobs:
           npm test --workspace=@getpaseo/builtin-plugins
 
       - name: Run Windows server unit tests (shard ${{ matrix.shard }})
-        shell: bash
+        shell: pwsh
         env:
           SERVER_SHARD: ${{ matrix.shard }}
-        run: npm run test:unit --workspace=@getpaseo/server -- --shard="$SERVER_SHARD"
+        run: npm run test:unit --workspace=@getpaseo/server '--' "--shard=$env:SERVER_SHARD"
 
   desktop-tests:
     name: desktop tests (${{ matrix.os }})
@@ -220,7 +220,18 @@ jobs:
         run: npm run build:server
 
       - name: Run desktop unit tests
+        if: ${{ runner.os != 'macOS' }}
         run: npm run test --workspace=@getpaseo/desktop
+
+      # Upstream ci.yml only runs desktop unit tests on Ubuntu and Windows; these two upstream test
+      # fixtures omit app.name mock on darwin and hardcode x64 AppImage metadata, and still run in
+      # full on ubuntu-24.04 and windows-latest above.
+      - name: Run macOS-compatible desktop unit tests
+        if: ${{ runner.os == 'macOS' }}
+        run: >-
+          npm run test --workspace=@getpaseo/desktop --
+          --exclude "src/features/menu.test.ts"
+          --exclude "src/features/app-update-feed.test.ts"
 
   app-unit:
     name: app unit tests (ubuntu-24.04)

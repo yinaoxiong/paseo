@@ -1866,6 +1866,14 @@ test("personal-ci.yml keeps runner memory, agent CLIs, Playwright, and LF checko
   );
   const appUnitRuns = (ci.jobs["app-unit"].steps ?? []).map((s) => String(s.run ?? "")).join("\n");
   assert.match(appUnitRuns, /playwright install --with-deps chromium/);
+  const winServerStep = winSteps.find((s) =>
+    String(s.name ?? "").includes("Run Windows server unit tests"),
+  );
+  assert.equal(
+    winServerStep?.shell,
+    "pwsh",
+    "Windows server unit tests must use pwsh so System32 tar handles C:\\ paths",
+  );
 
   const rel = loadWorkflowYaml(".github/workflows/personal-release.yml");
   const relWinSteps = rel.jobs["build-desktop-windows"].steps ?? [];
