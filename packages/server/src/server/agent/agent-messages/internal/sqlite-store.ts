@@ -1,5 +1,5 @@
 import type { AgentAttachment, QueuedProviderSwitch } from "@getpaseo/protocol/messages";
-import type { DaemonDatabase, SchemaModule, WriteSql } from "../../../database/index.js";
+import type { DaemonDatabase, ReadSql, SchemaModule, WriteSql } from "../../../database/index.js";
 import type { AgentPromptSource } from "../envelope.js";
 import {
   MAX_AGENT_QUEUE_DEPTH,
@@ -233,6 +233,13 @@ function enqueueInTransaction(input: {
   return { status: "inserted", record };
 }
 
+// A private v2 used the second migration for settled notices. Leave the
+// upstream version sequence intact, including the next available migration.
+function needsQueueAuthorColumn(sql: ReadSql): boolean {
+  const columns = sql.all<{ name: string }>("PRAGMA table_info(agent_message_queue_items)");
+  return columns.length > 0 && !columns.some(({ name }) => name === "author_json");
+}
+
 /**
  * Durable SQLite `AgentMessageQueueStore` backed by the daemon database.
  * Open the database with `agentMessageQueueSchema`.
@@ -240,6 +247,13 @@ function enqueueInTransaction(input: {
 export function createSqliteAgentMessageQueueStore(
   database: DaemonDatabase,
 ): AgentMessageQueueStore {
+  if (database.read(needsQueueAuthorColumn)) {
+    database.write((sql) => {
+      if (needsQueueAuthorColumn(sql)) {
+        sql.exec("ALTER TABLE agent_message_queue_items ADD COLUMN author_json TEXT");
+      }
+    });
+  }
   return {
     async listAll(): Promise<PersistedQueuedMessage[]> {
       return database.read((sql) =>
