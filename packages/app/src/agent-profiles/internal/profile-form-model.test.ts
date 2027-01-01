@@ -638,7 +638,7 @@ describe("openAgentProfileForm", () => {
       expect(model.getState().controlsRequest?.providerOptions).toBeUndefined();
     });
 
-    it("saves a toggle again when the model that draws it returns", () => {
+    it("does not revive a discarded toggle when the model that draws it returns", () => {
       const model = toggledOnOpus();
       model.setModel("claude-haiku-4-5", { label: "Haiku 4.5" });
       model.applyControls(model.getState().controlsRequestKey ?? "", NO_CONTROLS);
@@ -646,7 +646,9 @@ describe("openAgentProfileForm", () => {
       model.setModel("claude-opus-5", { label: "Opus 5" });
       model.applyControls(model.getState().controlsRequestKey ?? "", FAST);
 
-      expect(model.getState().submitValue?.options).toEqual({ fast_mode: true });
+      expect(model.getState().submitValue?.options).toEqual({});
+      expect(model.getState().controlOptions).toEqual({ fast_mode: false });
+      expect(model.getState().controlsRequest?.providerOptions).toBeUndefined();
     });
 
     it("does not save a stored toggle profile either", () => {
@@ -822,4 +824,30 @@ describe("buildInstantAgentProfile", () => {
       options: {},
     });
   });
+});
+
+it("prunes retired stored profile choices but preserves opaque options and explicit Normal", () => {
+  const model = openWithCatalog({
+    mode: "edit",
+    profile: {
+      id: "p1",
+      name: "Stored",
+      provider: "claude",
+      model: "claude-opus-5",
+      options: {
+        fast_mode: true,
+        plugin_opaque: { enabled: false, limit: 0 },
+        service_tier: "default",
+      },
+    },
+  });
+  model.applyControls(model.getState().controlsRequestKey ?? "", FAST);
+  model.setModel("claude-haiku-4-5", { label: "Haiku 4.5" });
+  model.applyControls(model.getState().controlsRequestKey ?? "", NO_CONTROLS);
+  model.setModel("claude-opus-5", { label: "Opus 5" });
+  model.applyControls(model.getState().controlsRequestKey ?? "", FAST);
+  const expected = { plugin_opaque: { enabled: false, limit: 0 }, service_tier: "default" };
+  expect(model.getState().options).toEqual(expected);
+  expect(model.getState().submitValue?.options).toEqual(expected);
+  expect(model.getState().controlsRequest?.providerOptions).toEqual(expected);
 });

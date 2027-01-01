@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useState, type ReactNode } from "react";
 import {
   Keyboard,
   Pressable,
@@ -16,16 +16,16 @@ import { useIsCompactFormFactor } from "@/constants/layout";
 import { isNative, isWeb } from "@/constants/platform";
 import { usePointerCapabilities } from "@/hooks/pointer-capabilities";
 import type { AgentMetric } from "@getpaseo/protocol/agent-types";
-import { useHostReportsUsage } from "@/usage";
+import { AgentUsage, useHostReportsUsage } from "@/usage";
 import type { Theme } from "@/styles/theme";
 import { TOOLBAR_DISC_SIZE, type ToolbarRing } from "@/components/ui/control-geometry";
 import { ContextWindowDetails } from "./context-window-details";
 import { DetailsSheet } from "./details-sheet";
 import { formatContextPercentage } from "./context-window-meter.utils";
 
-interface ContextWindowMeterProps {
-  serverId: string;
-  agentId: string;
+interface ContextWindowMeterViewProps {
+  showsUsage?: boolean;
+  renderAccountUsage?: (refreshable: boolean) => ReactNode;
   maxTokens: number | null;
   usedTokens: number | null;
   totalCostUsd?: number | null;
@@ -156,21 +156,46 @@ const ContextWindowRing = withUnistyles(function ContextWindowRing({
   );
 });
 
-export function ContextWindowMeter({
-  serverId,
-  agentId,
+interface ContextWindowMeterProps extends Omit<
+  ContextWindowMeterViewProps,
+  "showsUsage" | "renderAccountUsage"
+> {
+  serverId: string;
+  agentId: string;
+}
+
+/** Durable-agent account usage is opt-in at this wrapper, never inferred by token presentation. */
+export function ContextWindowMeter({ serverId, agentId, ...props }: ContextWindowMeterProps) {
+  const showsUsage = useHostReportsUsage(serverId);
+  const renderAccountUsage = useCallback(
+    (refreshable: boolean) => (
+      <AgentUsage serverId={serverId} agentId={agentId} refreshable={refreshable} />
+    ),
+    [serverId, agentId],
+  );
+  return (
+    <ContextWindowMeterView
+      {...props}
+      showsUsage={showsUsage}
+      renderAccountUsage={renderAccountUsage}
+    />
+  );
+}
+
+export function ContextWindowMeterView({
+  showsUsage = false,
+  renderAccountUsage,
   maxTokens,
   usedTokens,
   totalCostUsd,
   sessionMetrics = EMPTY_METRICS,
   showPercentage = false,
   toolbarRing,
-}: ContextWindowMeterProps) {
+}: ContextWindowMeterViewProps) {
   const { t, i18n } = useTranslation();
   const { width } = useWindowDimensions();
   // Usage cards and session metrics need a wider popover; without them it keeps the plain tooltip
   // shape.
-  const showsUsage = useHostReportsUsage(serverId);
   const isWide = showsUsage || sessionMetrics.length > 0;
   const popoverWidth = Math.min(USAGE_POPOVER_WIDTH, width - 24);
   // Compact screens and touch-first browsers open the details in a sheet, which can hold a
@@ -218,12 +243,11 @@ export function ContextWindowMeter({
       uniProps={meterColors}
     />
   );
-  const percentageLabel =
-    showPercentage && context ? (
-      <Text style={styles.percentageLabel}>
-        {formatContextPercentage(context.percentage, i18n.resolvedLanguage)}
-      </Text>
-    ) : null;
+  const percentageLabel = showPercentage ? (
+    <Text style={styles.percentageLabel}>
+      {context ? formatContextPercentage(context.percentage, i18n.resolvedLanguage) : "?"}
+    </Text>
+  ) : null;
   const accessibilityLabel = context
     ? t("contextWindow.accessibility", { percentage: context.percentage })
     : t("contextWindow.accessibilityNoData");
@@ -243,13 +267,13 @@ export function ContextWindowMeter({
         </Pressable>
         <DetailsSheet open={isSheetOpen} onClose={closeSheet} title={t("contextWindow.title")}>
           <ContextWindowDetails
-            serverId={serverId}
-            agentId={agentId}
             context={context}
+            maxTokens={maxTokens}
+            usedTokens={usedTokens}
             sessionCost={formattedSessionCost}
             sessionMetrics={sessionMetrics}
             showTitle={false}
-            refreshable
+            accountUsage={renderAccountUsage?.(true)}
           />
         </DetailsSheet>
       </>
@@ -285,13 +309,13 @@ export function ContextWindowMeter({
           testID="context-window-meter-tooltip"
         >
           <ContextWindowDetails
-            serverId={serverId}
-            agentId={agentId}
             context={context}
+            maxTokens={maxTokens}
+            usedTokens={usedTokens}
             sessionCost={formattedSessionCost}
             sessionMetrics={sessionMetrics}
             showTitle
-            refreshable={false}
+            accountUsage={renderAccountUsage?.(false)}
           />
         </TooltipContent>
       </Tooltip>
@@ -320,13 +344,13 @@ export function ContextWindowMeter({
         style={popoverStyle}
       >
         <ContextWindowDetails
-          serverId={serverId}
-          agentId={agentId}
           context={context}
+          maxTokens={maxTokens}
+          usedTokens={usedTokens}
           sessionCost={formattedSessionCost}
           sessionMetrics={sessionMetrics}
           showTitle
-          refreshable
+          accountUsage={renderAccountUsage?.(true)}
         />
       </HoverCardContent>
     </HoverCard>

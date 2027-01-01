@@ -55,7 +55,7 @@ import { settingsStyles } from "@/styles/settings";
 import type { HostProfile } from "@/types/host-connection";
 import { confirmDialog } from "@/utils/confirm-dialog";
 import { isVersionMismatch } from "@/desktop/updates/desktop-updates";
-import { resolveAppVersion } from "@/utils/app-version";
+import { useDesktopRuntimeInfo } from "@/desktop/updates/runtime-info";
 import { formatConnectionStatus, getConnectionStatusTone } from "@/utils/daemons";
 import { HostRefusalAlert } from "@/hosts/host-refusal-alert";
 import { ICON_SIZE } from "@/styles/theme";
@@ -688,7 +688,7 @@ function UpdateDaemonCard({ host }: { host: HostProfile }) {
     (state) => state.sessions[host.serverId]?.serverInfo?.desktopManaged === true,
   );
 
-  const appVersion = resolveAppVersion();
+  const { appVersion } = useDesktopRuntimeInfo();
   const hasVersionMismatch = isVersionMismatch(appVersion, daemonVersion);
 
   useEffect(() => {

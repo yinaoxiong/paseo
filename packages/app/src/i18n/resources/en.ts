@@ -344,6 +344,7 @@ export const en = {
     },
   },
   agentControls: {
+    featureStatus: { pending: "Pending", applying: "Applying", error: "Failed" },
     provider: {
       fallback: "Provider",
       select: "Select agent provider",

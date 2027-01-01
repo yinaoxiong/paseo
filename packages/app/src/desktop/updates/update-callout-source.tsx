@@ -58,7 +58,7 @@ export function UpdateCalloutSource() {
   const callouts = useSidebarCallouts();
   const { theme } = useUnistyles();
   const {
-    isDesktopApp,
+    updatesSupported,
     updateMode,
     isLoadingSettings,
     status,
@@ -78,7 +78,7 @@ export function UpdateCalloutSource() {
     void checkForUpdates();
   });
   useEffect(() => {
-    if (!isDesktopApp || isLoadingSettings || updateMode === "off") return;
+    if (!updatesSupported || isLoadingSettings || updateMode === "off") return;
 
     void checkForUpdates({ intent: "automatic", silent: true });
 
@@ -91,11 +91,11 @@ export function UpdateCalloutSource() {
         clearInterval(intervalRef.current);
       }
     };
-  }, [isDesktopApp, isLoadingSettings, updateMode, checkForUpdates]);
+  }, [updatesSupported, isLoadingSettings, updateMode, checkForUpdates]);
 
   useEffect(() => {
     const descriptor = resolveUpdateCalloutDescriptor({
-      isDesktopApp,
+      isDesktopApp: updatesSupported,
       status,
       isInstalling,
       availableUpdate,
@@ -127,7 +127,7 @@ export function UpdateCalloutSource() {
     downloadProgress,
     errorMessage,
     install,
-    isDesktopApp,
+    updatesSupported,
     isInstalling,
     retry,
     status,

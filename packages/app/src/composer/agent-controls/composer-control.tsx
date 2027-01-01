@@ -61,6 +61,9 @@ export type ComposerControlItem =
       choices: readonly ComposerControlChoice[];
       /** Names a value the choices do not list, such as a pick that a search no longer returns. */
       valueLabel?: string;
+      /** The selected value with its provider application status, without changing choice labels. */
+      displayValue?: string;
+      statusMessage?: string;
       onChange: (value: string) => void | Promise<void>;
       /** The toolbar trigger shows only the icon. */
       iconOnly?: boolean;
@@ -167,10 +170,12 @@ function describeControl(
       description: choice.description,
     })),
     selectedId: String(item.value ?? ""),
-    value: choiceLabel,
+    value: item.displayValue ?? choiceLabel,
     iconOnly,
     // An icon-only trigger names its value; a sheet row shows the value, so it names the action.
-    tooltip: iconOnly && !isSheet ? `${item.title}: ${choiceLabel}` : (item.tooltip ?? item.title),
+    tooltip:
+      item.statusMessage ??
+      (iconOnly && !isSheet ? `${item.title}: ${choiceLabel}` : (item.tooltip ?? item.title)),
     opensList: true,
   };
 }
@@ -226,7 +231,19 @@ export function ComposerControl({
   const anchorRef = useRef<View>(null);
   const isSheet = surface === "sheet";
   const isField = surface === "field";
-  const sheetHeader = useMemo<SheetHeader>(() => ({ title: item.title }), [item.title]);
+  const statusMessage = item.type === "select" ? item.statusMessage : undefined;
+  const compact = useIsCompactFormFactor();
+  const optionHeader = useMemo<SheetHeader | undefined>(() => {
+    if (!compact || (!isSheet && !statusMessage)) return undefined;
+    return {
+      title: item.title,
+      subtitle: statusMessage ? <Text style={styles.statusText}>{statusMessage}</Text> : undefined,
+    };
+  }, [compact, isSheet, item.title, statusMessage]);
+  const stickyHeader = useMemo(() => {
+    if (compact || !statusMessage) return undefined;
+    return <Text style={[styles.statusText, styles.desktopStatus]}>{statusMessage}</Text>;
+  }, [compact, statusMessage]);
   const view = useMemo(() => describeControl(item, surface, t), [item, surface, t]);
 
   const { pending, run } = usePendingRun();
@@ -298,7 +315,8 @@ export function ComposerControl({
           presentation={isSheet ? "push" : undefined}
           desktopPlacement={DESKTOP_PLACEMENT[surface]}
           {...listProps(select)}
-          header={isSheet ? sheetHeader : undefined}
+          header={optionHeader}
+          stickyHeader={stickyHeader}
         />
       ) : null}
     </>
@@ -422,6 +440,15 @@ const styles = StyleSheet.create((theme) => ({
     flexDirection: "row",
     alignItems: "center",
     gap: theme.spacing[2],
+  },
+  statusText: {
+    color: theme.colors.foregroundMuted,
+    fontSize: theme.fontSize.sm,
+    lineHeight: theme.fontSize.sm * 1.4,
+  },
+  desktopStatus: {
+    paddingHorizontal: theme.spacing[3],
+    paddingTop: theme.spacing[2],
   },
   fieldIcon: { color: theme.colors.foregroundMuted },
   blue: { color: theme.colors.palette.blue[400] },

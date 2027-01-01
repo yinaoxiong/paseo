@@ -58,6 +58,34 @@ function renderControls(items: ComposerControlItem[], surface: "toolbar" | "shee
 }
 
 describe("ComposerControls", () => {
+  it("renders context status in the anchored desktop combobox", async () => {
+    const context: ComposerControlItem = {
+      ...base,
+      type: "select",
+      value: "default",
+      choices: [
+        { value: "default", label: "Default" },
+        { value: "1000000", label: "1M" },
+      ],
+      onChange: vi.fn(),
+      statusMessage: "Waiting for the current turn",
+    };
+    render(
+      <ToastApiProvider api={createToast()}>
+        <ComposerControls
+          items={[context]}
+          surface="toolbar"
+          openId={context.id}
+          onOpenIdChange={ignoreOpenChange}
+        />
+      </ToastApiProvider>,
+    );
+    const picker = await screen.findByRole("dialog");
+    expect(picker.textContent).toContain("Waiting for the current turn");
+    expect(screen.getByRole("button", { name: "Waiting for the current turn" })).toBeDefined();
+    expect(screen.getByText("1M")).toBeDefined();
+  });
+
   it("shows a select's chosen label, or only its icon when asked", () => {
     const select: ComposerControlItem = {
       ...base,
@@ -221,3 +249,40 @@ describe("provider option controls", () => {
     expect(screen.getByRole("button", { name: "Ultracode: On" })).toBeDefined();
   });
 });
+
+it.each(["pending", "applying", "error", "applied"] as const)(
+  "shows provider context phase %s through the production composer controls",
+  (phase) => {
+    function ContextControl() {
+      const items = useAgentControlItems({
+        surface: "toolbar",
+        presentation: resolveComposerControlPresentation("full"),
+        thinking: null,
+        optionControls: {
+          controls: [
+            {
+              type: "select",
+              key: "context_window",
+              label: "Context",
+              choices: [{ value: "500000", label: "500K" }],
+              status: { phase, appliedValue: "300000", message: "Waiting for the current turn" },
+            },
+          ],
+          options: { context_window: "500000" },
+          onSetOption: () => undefined,
+        },
+      });
+      return <Controls items={items.features} surface="toolbar" toast={createToast()} />;
+    }
+    render(<ContextControl />);
+    const phaseLabels = {
+      pending: " · Pending",
+      applying: " · Applying",
+      error: " · Failed",
+      applied: "",
+    };
+    expect(screen.getByTestId("agent-feature-context_window").textContent).toContain(
+      `500K${phaseLabels[phase]}`,
+    );
+  },
+);

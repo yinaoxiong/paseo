@@ -21,7 +21,7 @@ import {
 import { useBuiltInDaemonManagement } from "@/desktop/hooks/use-built-in-daemon-management";
 import { useDaemonStatus } from "@/desktop/hooks/use-daemon-status";
 import { useDesktopSettings, type DesktopSettings } from "@/desktop/settings/desktop-settings";
-import { resolveAppVersion } from "@/utils/app-version";
+import { useDesktopRuntimeInfo } from "@/desktop/updates/runtime-info";
 import { CODE_SURFACE_DATASET } from "@/styles/code-surface";
 
 type DesktopDaemonSettings = DesktopSettings["daemon"];
@@ -312,7 +312,7 @@ export function LocalDaemonSection() {
   const { t } = useTranslation();
   const { theme } = useUnistyles();
   const showSection = shouldUseDesktopDaemon();
-  const appVersion = resolveAppVersion();
+  const { appVersion } = useDesktopRuntimeInfo();
   const { settings, updateSettings, isLoading: isLoadingSettings } = useDesktopSettings();
   const daemonSettings = settings.daemon;
   const updateDaemonSettings = useCallback(

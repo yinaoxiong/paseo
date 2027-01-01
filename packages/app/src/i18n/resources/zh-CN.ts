@@ -346,6 +346,7 @@ export const zhCN: TranslationResources = {
     },
   },
   agentControls: {
+    featureStatus: { pending: "待处理", applying: "应用中", error: "失败" },
     provider: {
       fallback: "提供商",
       select: "选择智能体提供商",

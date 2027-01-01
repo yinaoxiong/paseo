@@ -99,10 +99,12 @@ describe("desktop-updates helpers", () => {
     expect(
       parseDesktopRuntimeInfo({
         appVersion: " 0.1.64 ",
+        updatesSupported: false,
         runningUnderARM64Translation: true,
       }),
     ).toEqual({
       appVersion: "0.1.64",
+      updatesSupported: false,
       runningUnderARM64Translation: true,
     });
     expect(parseDesktopRuntimeInfo(null)).toEqual({

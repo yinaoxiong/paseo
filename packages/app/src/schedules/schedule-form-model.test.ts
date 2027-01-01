@@ -242,6 +242,85 @@ describe("schedule form model", () => {
     );
   });
 
+  it("preserves stored alias and hidden settings on prompt-only edits after catalog refresh", () => {
+    const schedule = scheduleOnHost({
+      serverId: "host-b",
+      serverName: "Host B",
+      cwd: "/repo/b",
+      model: "model-b-legacy",
+    });
+    if (schedule.target.type !== "new-agent") throw new Error("expected new-agent");
+    schedule.target.config.providerOptions = { fast: false, budget: 0 };
+    const form = open({ mode: "edit", schedule, defaults: { projectTargets: PROJECT_TARGETS } });
+    form.applyProviderSnapshot("host-b", providerSnapshot(THINKING_MODELS, "loading"));
+    form.applyProviderSnapshot("host-b", providerSnapshot(THINKING_MODELS));
+    form.setPrompt("only the prompt changed");
+    form.applyProviderSnapshot("host-b", providerSnapshot(THINKING_MODELS));
+    expect(form.getState().selectedModel).toBe("model-b");
+    const patch = form.getAgentUpdate();
+    for (const field of ["provider", "model", "modeId", "thinkingOptionId", "providerOptions"]) {
+      expect(patch).not.toHaveProperty(field);
+    }
+  });
+
+  it("submits only explicit mode/thinking edits without writing catalog defaults or aliases", () => {
+    const schedule = scheduleOnHost({
+      serverId: "host-b",
+      serverName: "Host B",
+      cwd: "/repo/b",
+      model: "model-b-legacy",
+    });
+    if (schedule.target.type !== "new-agent") throw new Error("expected new-agent");
+    delete schedule.target.config.modeId;
+    delete schedule.target.config.thinkingOptionId;
+    const form = open({ mode: "edit", schedule, defaults: { projectTargets: PROJECT_TARGETS } });
+    form.applyProviderSnapshot("host-b", providerSnapshot(THINKING_MODELS));
+    expect(form.getState().selectedModel).toBe("model-b");
+    expect(form.getState().selectedMode).toBe("load-test");
+    for (const field of ["provider", "model", "modeId", "thinkingOptionId"])
+      expect(form.getAgentUpdate()).not.toHaveProperty(field);
+    form.setSessionMode("load-test");
+    expect(form.getAgentUpdate()).toMatchObject({ modeId: "load-test" });
+    expect(form.getAgentUpdate()).not.toHaveProperty("model");
+    expect(form.getAgentUpdate()).not.toHaveProperty("thinkingOptionId");
+    form.setThinking("low");
+    expect(form.getAgentUpdate()).toMatchObject({ modeId: "load-test", thinkingOptionId: "low" });
+    expect(form.getAgentUpdate()).not.toHaveProperty("model");
+    form.setModel("codex", "another-model");
+    expect(form.getAgentUpdate()).toMatchObject({ provider: "codex", model: "another-model" });
+  });
+
+  it("does not overwrite hidden provider options when saving an existing schedule", () => {
+    const schedule = scheduleOnHost({
+      serverId: "host-b",
+      serverName: "Host B",
+      cwd: "/repo/b",
+      model: "model-b",
+    });
+    if (schedule.target.type !== "new-agent") throw new Error("expected new-agent");
+    schedule.target.config.providerOptions = { fast: false, count: 0 };
+    const form = open({
+      mode: "edit",
+      schedule,
+      defaults: { projectTargets: PROJECT_TARGETS, preferences: {} },
+    });
+    form.applyProviderSnapshot("host-b", providerSnapshot(THINKING_MODELS));
+    const patch = form.getAgentUpdate();
+    expect(patch).not.toHaveProperty("model");
+    expect(patch).not.toHaveProperty("thinkingOptionId");
+    expect(patch).not.toHaveProperty("providerOptions");
+    expect(schedule.target.config.providerOptions).toEqual({ fast: false, count: 0 });
+    form.setModel("mock", "model-c");
+    expect(form.getAgentUpdate()).toMatchObject({
+      provider: "mock",
+      model: "model-c",
+      thinkingOptionId: "low",
+    });
+    form.setSessionMode("");
+    form.setThinking("");
+    expect(form.getAgentUpdate()).toMatchObject({ modeId: null, thinkingOptionId: null });
+  });
+
   it("opens edit from the schedule host snapshot and completes that host resolution", () => {
     const previous = open({
       mode: "edit",

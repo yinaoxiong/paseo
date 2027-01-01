@@ -23,8 +23,10 @@ import { configureAppUpdateFeed } from "./app-update-feed.js";
 import { createAppUpdatePacing } from "./app-update-pacing.js";
 import { rolloutBucket } from "./app-update-rollout.js";
 import type { AppReleaseChannel, AppUpdateCheckIntent } from "./app-update-types.js";
+import { isPersonalBuild } from "./personal-build.js";
 
 export {
+  isPersonalBuild,
   type AppReleaseChannel,
   type AppUpdateCheckIntent,
   type AppUpdateCheckResult,
@@ -38,6 +40,8 @@ const UPDATE_CHANNEL_NOT_PUBLISHED_CODES = new Set([
   "ERR_UPDATER_CHANNEL_FILE_NOT_FOUND",
   "ERR_UPDATER_NO_PUBLISHED_VERSIONS",
 ]);
+
+const PERSONAL_UPDATE_MESSAGE = "Personal builds are updated manually from the fork's releases.";
 
 interface AppUpdateLogSink {
   info(message: string, details: object): void;
@@ -426,7 +430,7 @@ const appUpdateService = createAppUpdateService({
  * update cooldown. Call once when the app is ready. Never rejects.
  */
 export function startAppUpdatePacing(): Promise<void> {
-  if (!app.isPackaged) return Promise.resolve();
+  if (!app.isPackaged || isPersonalBuild(app.getVersion())) return Promise.resolve();
   return appUpdatePacing.start();
 }
 
@@ -441,6 +445,18 @@ export async function checkForAppUpdate({
   intent: AppUpdateCheckIntent;
   autoDownload?: boolean;
 }): Promise<AppUpdateCheckResult> {
+  if (isPersonalBuild(currentVersion)) {
+    return {
+      hasUpdate: false,
+      readyToInstall: false,
+      downloading: false,
+      currentVersion,
+      latestVersion: currentVersion,
+      body: null,
+      date: null,
+      errorMessage: intent === "manual" ? PERSONAL_UPDATE_MESSAGE : null,
+    };
+  }
   updateLifecycleLog.checkStarted({ currentVersion, releaseChannel, intent });
   const result = await appUpdateService.checkForAppUpdate({
     currentVersion,
@@ -470,6 +486,13 @@ export async function downloadAndInstallUpdate(
   },
   onBeforeQuit?: () => Promise<void>,
 ): Promise<AppUpdateInstallResult> {
+  if (isPersonalBuild(currentVersion)) {
+    return {
+      installed: false,
+      version: null,
+      message: PERSONAL_UPDATE_MESSAGE,
+    };
+  }
   return appUpdateService.downloadAndInstallUpdate(
     { currentVersion, releaseChannel },
     onBeforeQuit,
@@ -485,6 +508,7 @@ export async function installAppUpdateOnQuit({
   releaseChannel: AppReleaseChannel;
   signal: AbortSignal;
 }): Promise<boolean> {
+  if (isPersonalBuild(currentVersion)) return false;
   if (
     !shouldInstallAppUpdateOnQuit({
       platform: process.platform,

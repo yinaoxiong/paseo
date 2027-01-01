@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useCallback, useMemo } from "react";
 import type { ReactNode } from "react";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
-import { BottomSheetScrollView } from "@gorhom/bottom-sheet";
+import { BottomSheetScrollView, useBottomSheetModalInternal } from "@gorhom/bottom-sheet";
 import type { ToolCallDetail, McpToolIdentity } from "@getpaseo/protocol/agent-types";
 import {
   IsolatedBottomSheetModal,
@@ -13,6 +13,7 @@ import {
   SheetHeaderView,
   type SheetHeader,
 } from "@/components/adaptive-modal-sheet";
+import { isWeb } from "@/constants/platform";
 import { ICON_SIZE } from "@/styles/theme";
 import type { ToolCallIconComponent } from "@/utils/tool-call-icon";
 import { ToolCallDetailsContent } from "./tool-call-details";
@@ -87,16 +88,30 @@ interface ToolCallSheetProviderProps {
   children: ReactNode;
 }
 
+interface ToolCallSheetPresentation {
+  data: ToolCallSheetData;
+  portalHost: string | undefined;
+}
+
 export function ToolCallSheetProvider({ children }: ToolCallSheetProviderProps) {
-  const [sheetData, setSheetData] = React.useState<ToolCallSheetData | null>(null);
+  const { hostName } = useBottomSheetModalInternal();
+  const [presentation, setPresentation] = React.useState<ToolCallSheetPresentation | null>(null);
   const [isSheetOpen, setIsSheetOpen] = React.useState(false);
 
   const snapPoints = useMemo(() => ["60%", "95%"], []);
 
-  const openToolCall = useCallback((data: ToolCallSheetData) => {
-    setSheetData(data);
-    setIsSheetOpen(true);
-  }, []);
+  const openToolCall = useCallback(
+    (data: ToolCallSheetData) => {
+      // The Web host can change with the responsive layout while this provider is closed.
+      // The modal captures its portal removal host at mount, so key each presentation to that host.
+      setPresentation((current) => ({
+        data,
+        portalHost: current ? current.portalHost : hostName,
+      }));
+      setIsSheetOpen(true);
+    },
+    [hostName],
+  );
 
   const closeToolCall = useCallback(() => {
     setIsSheetOpen(false);
@@ -113,7 +128,7 @@ export function ToolCallSheetProvider({ children }: ToolCallSheetProviderProps) 
 
   const handleToolCallSheetDismiss = useCallback(() => {
     handleSheetDismiss();
-    setSheetData(null);
+    setPresentation(null);
   }, [handleSheetDismiss]);
 
   const contextValue = useMemo(
@@ -125,6 +140,7 @@ export function ToolCallSheetProvider({ children }: ToolCallSheetProviderProps) 
     <ToolCallSheetContext.Provider value={contextValue}>
       {children}
       <ToolCallSheetModal
+        key={isWeb && presentation ? (presentation.portalHost ?? "root") : undefined}
         ref={bottomSheetRef}
         contextBridge={null}
         snapPoints={snapPoints}
@@ -135,7 +151,7 @@ export function ToolCallSheetProvider({ children }: ToolCallSheetProviderProps) 
         backdropOpacity={0.5}
         enablePanDownToClose
       >
-        {sheetData && <ToolCallSheetContent data={sheetData} onClose={closeToolCall} />}
+        {presentation && <ToolCallSheetContent data={presentation.data} onClose={closeToolCall} />}
       </ToolCallSheetModal>
     </ToolCallSheetContext.Provider>
   );

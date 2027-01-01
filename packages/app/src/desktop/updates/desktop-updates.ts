@@ -33,6 +33,7 @@ export interface DesktopAppUpdateInstallResult {
 
 export interface DesktopRuntimeInfo {
   appVersion: string | null;
+  updatesSupported?: boolean;
   runningUnderARM64Translation: boolean;
 }
 
@@ -123,6 +124,9 @@ export function parseDesktopRuntimeInfo(raw: unknown): DesktopRuntimeInfo {
 
   return {
     appVersion: toStringOrNull(raw.appVersion),
+    ...(typeof raw.updatesSupported === "boolean"
+      ? { updatesSupported: raw.updatesSupported }
+      : {}),
     runningUnderARM64Translation: raw.runningUnderARM64Translation === true,
   };
 }
@@ -230,7 +234,7 @@ export function normalizeVersionForComparison(version: string | null | undefined
     return null;
   }
 
-  return value.replace(/^v/i, "");
+  return value.replace(/^v/i, "").replace(/-personal\.(\d+)$/, "+personal.$1");
 }
 
 export function isVersionMismatch(

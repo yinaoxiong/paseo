@@ -53,7 +53,8 @@ export async function readAccessList(daemon: IsolatedHostDaemon): Promise<{
 }
 
 export interface IsolatedHostDaemonOptions {
-  /** Written to the daemon's config.json; `mutableRelay` adds `daemon.relay` to it. */
+  configuredRelay?: boolean;
+  /** Written to the daemon's config.json; mutableRelay adds daemon.relay to it. */
   config?: { daemon?: Record<string, unknown>; [key: string]: unknown };
   environment?: Record<string, string | undefined>;
   /** Give the daemon a throwaway HOME and blank provider logins (default true). */
@@ -94,14 +95,14 @@ export async function getAvailableHostDaemonPort(): Promise<number> {
  * Resolves once this daemon answers on its port. An open TCP port is not
  * enough: the port is released before the daemon binds it, and whatever takes
  * it in between also accepts connections while the daemon exits with
- * EADDRINUSE. Only the daemon's own status reports its server id. Published
- * daemons can serve status before they accept WebSocket upgrades.
+ * EADDRINUSE. Match the daemon's server ID and wait for its WebSocket
+ * upgrade before a scenario tries to connect or reconnect.
  */
 async function waitForServer(
   port: number,
   child: ChildProcess,
   identity: { serverId: string; paseoHome: string },
-  published: boolean,
+  published = false,
 ): Promise<void> {
   const deadline = Date.now() + 90_000;
   let lastError: unknown = null;
@@ -124,7 +125,7 @@ async function waitForServer(
       }
       const serverId = await readServerId(port, request);
       if (serverId === identity.serverId) {
-        if (published) await checkWebSocketUpgrade(port);
+        await checkWebSocketUpgrade(port);
         return;
       }
       lastError = new Error(`Port ${port} is served by ${serverId}, not ${identity.serverId}`);
@@ -182,10 +183,42 @@ function withMutableRelay(
   };
 }
 
+export function configuredFixtureRelayEnv(config: IsolatedHostDaemonOptions["config"]) {
+  const relay = config?.daemon?.relay as Record<string, unknown> | undefined;
+  const endpoint = relay?.endpoint;
+  const port =
+    typeof endpoint === "string" && /^127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(endpoint)
+      ? Number(endpoint.slice("127.0.0.1:".length))
+      : 0;
+  if (
+    typeof endpoint !== "string" ||
+    port === 0 ||
+    port > 65535 ||
+    relay?.enabled !== true ||
+    relay.publicEndpoint !== endpoint ||
+    relay.useTls !== false ||
+    relay.publicUseTls !== false
+  ) {
+    throw new Error("Configured test Relay must use its owned loopback endpoint");
+  }
+  return {
+    PASEO_RELAY_ENABLED: "1",
+    PASEO_RELAY_ENDPOINT: endpoint,
+    PASEO_RELAY_PUBLIC_ENDPOINT: endpoint,
+    PASEO_RELAY_USE_TLS: "0",
+    PASEO_RELAY_PUBLIC_USE_TLS: "0",
+  };
+}
+
+function resolveConfiguredRelayEnv(options: IsolatedHostDaemonOptions): Record<string, string> {
+  return options.configuredRelay ? configuredFixtureRelayEnv(options.config) : {};
+}
+
 export async function startIsolatedHostDaemon(
   serverId: string,
   options: IsolatedHostDaemonOptions = {},
 ): Promise<IsolatedHostDaemon> {
+  const configuredRelayEnv = resolveConfiguredRelayEnv(options);
   let port = await getAvailableHostDaemonPort();
 
   const metroPort = process.env.E2E_METRO_PORT;
@@ -280,6 +313,7 @@ export async function startIsolatedHostDaemon(
           ? `http://localhost:${metroPort},${options.environment.PASEO_CORS_ORIGINS}`
           : `http://localhost:${metroPort}`,
         PASEO_RELAY_ENABLED: options.mutableRelay ? undefined : "0",
+        ...configuredRelayEnv,
         PASEO_NODE_ENV: "development",
         NODE_ENV: "development",
       },

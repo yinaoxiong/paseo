@@ -126,13 +126,9 @@ describe("draft options model", () => {
 
     expect(ownDraftOptions(model.getState())).toEqual({ sandbox_mode: "read-only" });
 
-    // Back on a model that draws the control, the toggle applies again. The daemon's answer
-    // for the request without it said Fast was off; the request that carries it follows.
+    // Returning to a supported model does not resurrect the discarded private preference.
     model.applyResolved(answer("claude", "opus-again", { fast_mode: false }, [FAST_MODE]));
-    expect(ownDraftOptions(model.getState())).toEqual({
-      sandbox_mode: "read-only",
-      fast_mode: true,
-    });
+    expect(ownDraftOptions(model.getState())).toEqual({ sandbox_mode: "read-only" });
   });
 
   it("always sends an option no control has drawn", () => {
@@ -246,5 +242,70 @@ describe("draft options model", () => {
     model.setRemembered({ service_tier: "priority" });
     model.setRemembered({ service_tier: "priority" });
     expect(notifications).toBe(1);
+  });
+});
+
+describe("private remembered option lifecycle", () => {
+  it("filters the request to current controls without discarding remembered values on browse", () => {
+    const model = openDraftOptions({ provider: "codex", modelId: "first" });
+    model.setRemembered({ service_tier: "priority", retired: true });
+    model.applyResolved(answer("codex", "supported", { service_tier: "default" }));
+    expect(ownDraftOptions(model.getState())).toEqual({ service_tier: "priority" });
+    model.setOption("service_tier", "default");
+
+    model.observeModel("second");
+    model.applyResolved(answer("codex", "unsupported", {}, []));
+    expect(ownDraftOptions(model.getState())).toBeUndefined();
+    expect(model.getState().remembered).toEqual({ service_tier: "priority", retired: true });
+
+    model.observeModel("first");
+    model.applyResolved(answer("codex", "supported-again", { service_tier: "default" }));
+    expect(ownDraftOptions(model.getState())).toEqual({ service_tier: "priority" });
+  });
+
+  it("uses exact remembered model values for submission while controls reload", () => {
+    const model = openDraftOptions({ provider: "codex", modelId: "first" });
+    model.setRemembered({ service_tier: "default" });
+    model.applyResolved(answer("codex", "first", { service_tier: "default" }));
+    model.observeModel("second");
+    expect(ownDraftOptions(model.getState(), { service_tier: "priority" })).toEqual({
+      service_tier: "priority",
+    });
+    expect(ownDraftOptions(model.getState())).toBeUndefined();
+  });
+
+  it("drops a vanished seeded control while retaining opaque plugin options", () => {
+    const model = openDraftOptions({
+      provider: "codex",
+      seed: { service_tier: "priority", plugin: { enabled: true } },
+    });
+    model.applyResolved(answer("codex", "first", { service_tier: "priority" }));
+    model.setOption("token_budget", 5);
+    model.applyResolved(answer("codex", "without-speed", {}, []));
+    model.applyResolved(answer("codex", "with-speed", { service_tier: "default" }));
+    expect(ownDraftOptions(model.getState())).toEqual({
+      plugin: { enabled: true },
+      token_budget: 5,
+    });
+  });
+
+  it("keeps an explicit Normal selection over a Fast profile and remembered preference", () => {
+    const model = openDraftOptions({ provider: "codex", seed: { service_tier: "priority" } });
+    model.setRemembered({ service_tier: "priority" });
+    model.applyResolved(answer("codex", "first", { service_tier: "priority" }));
+    model.setOption("service_tier", "default");
+    model.applyResolved(answer("codex", "normal", { service_tier: "default" }));
+    expect(ownDraftOptions(model.getState())).toEqual({ service_tier: "default" });
+  });
+
+  it("ignores a departed provider's response when deciding which preferences to remove", () => {
+    const model = openDraftOptions({ provider: "claude" });
+    model.applyResolved(answer("claude", "first", {}, [WEB_SEARCH]));
+    model.observeProvider("codex");
+    model.setRemembered({ service_tier: "default" });
+    model.applyResolved(answer("claude", "stale", {}, []));
+    expect(model.getState().resolved).toBeNull();
+    model.applyResolved(answer("codex", "current", { service_tier: "default" }));
+    expect(ownDraftOptions(model.getState())).toEqual({ service_tier: "default" });
   });
 });

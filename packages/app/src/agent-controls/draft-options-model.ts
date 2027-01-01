@@ -32,9 +32,11 @@ export interface ResolvedDraftOptions {
 
 export interface DraftOptionsState {
   provider: string | null;
+  modelId?: string | null;
   seed: ProviderOptions;
   remembered: ProviderOptions;
   edits: ProviderOptions;
+  editRevision: number;
   resolved: ResolvedDraftOptions | null;
   /** Every key an answer for this provider has drawn as a control. */
   drawn: ReadonlySet<string>;
@@ -45,6 +47,7 @@ export interface DraftOptionsModel {
   subscribe: (listener: () => void) => () => void;
   /** The provider the draft's form now has. A different one than the model's is a manual choice. */
   observeProvider: (provider: string | null) => void;
+  observeModel: (modelId: string | null) => void;
   applyProfile: (profile: { provider: string; options: ProviderOptions }) => void;
   setRemembered: (remembered: ProviderOptions) => void;
   setOption: (key: string, value: unknown) => void;
@@ -54,6 +57,7 @@ export interface DraftOptionsModel {
 
 export function openDraftOptions(input: {
   provider: string | null;
+  modelId?: string | null;
   seed?: ProviderOptions;
   /**
    * The provider the draft's form has now. An edit belongs to it even before the screen has
@@ -63,9 +67,11 @@ export function openDraftOptions(input: {
 }): DraftOptionsModel {
   let state: DraftOptionsState = {
     provider: input.provider,
+    modelId: input.modelId,
     seed: input.seed ?? {},
     remembered: {},
     edits: {},
+    editRevision: 0,
     resolved: null,
     drawn: new Set(),
   };
@@ -83,7 +89,15 @@ export function openDraftOptions(input: {
       if (provider === current.provider) return current;
       // The first provider a draft picks does not discard what it was opened with.
       if (current.provider === null) return { ...current, provider };
-      return { ...current, provider, seed: {}, edits: {}, resolved: null, drawn: new Set() };
+      return {
+        ...current,
+        provider,
+        seed: {},
+        remembered: {},
+        edits: {},
+        resolved: null,
+        drawn: new Set(),
+      };
     });
   }
 
@@ -96,12 +110,26 @@ export function openDraftOptions(input: {
       };
     },
     observeProvider,
+    observeModel: (modelId) =>
+      publish((current) => {
+        if (current.modelId === modelId) return current;
+        return {
+          ...current,
+          modelId,
+          edits: Object.fromEntries(
+            Object.entries(current.edits).filter(([key]) => !current.drawn.has(key)),
+          ),
+          resolved: null,
+        };
+      }),
     applyProfile: (profile) =>
       publish((current) => ({
         ...current,
         provider: profile.provider,
         seed: profile.options,
+        remembered: current.provider === profile.provider ? current.remembered : {},
         edits: {},
+        editRevision: current.editRevision + 1,
         resolved: current.provider === profile.provider ? current.resolved : null,
         drawn: current.provider === profile.provider ? current.drawn : new Set(),
       })),
@@ -114,7 +142,11 @@ export function openDraftOptions(input: {
       publish((current) =>
         Object.is(current.edits[key], value)
           ? current
-          : { ...current, edits: { ...current.edits, [key]: value } },
+          : {
+              ...current,
+              edits: { ...current.edits, [key]: value },
+              editRevision: current.editRevision + 1,
+            },
       );
     },
     retainResolvedOption: (key, requestKey) => {
@@ -125,15 +157,25 @@ export function openDraftOptions(input: {
         return undefined;
       }
       const patch = { [key]: value };
-      publish((current) => ({ ...current, edits: { ...current.edits, ...patch } }));
+      publish((current) => ({
+        ...current,
+        edits: { ...current.edits, ...patch },
+        editRevision: current.editRevision + 1,
+      }));
       return patch;
     },
     applyResolved: (resolved) =>
-      publish((current) => ({
-        ...current,
-        resolved,
-        drawn: new Set([...current.drawn, ...resolved.controls.map((control) => control.key)]),
-      })),
+      publish((current) => {
+        if (resolved.provider !== current.provider) return current;
+        const keys = new Set(resolved.controls.map((control) => control.key));
+        return {
+          ...current,
+          resolved,
+          seed: withoutLostControls(current.seed, current.drawn, keys),
+          edits: withoutLostControls(current.edits, current.drawn, keys),
+          drawn: new Set([...current.drawn, ...keys]),
+        };
+      }),
   };
 }
 
@@ -141,14 +183,20 @@ export function openDraftOptions(input: {
  * Everything the draft would create with, for the daemon to resolve. A last-used value applies
  * once the provider has told us it still draws a control for that key, and never over the seed.
  * An edit of a key an earlier answer drew as a control stops applying when the latest answer
- * draws none for it (the model changed to one without that control) and applies again when a
- * control for it returns. An edit of a key no answer has drawn is an option without a control
- * and always applies.
+ * draws none for it. Remembered choices stay available for the next model that offers them.
+ * An edit of a key no answer has drawn is an option without a control and always applies.
  */
-export function ownDraftOptions(state: DraftOptionsState): ProviderOptions | undefined {
+export function ownDraftOptions(
+  state: DraftOptionsState,
+  optionsForUnresolvedModel?: ProviderOptions,
+): ProviderOptions | undefined {
   const controls = state.resolved?.controls ?? [];
   const controlKeys = new Set(controls.map((control) => control.key));
-  const remembered: ProviderOptions = {};
+  const remembered: ProviderOptions = state.resolved
+    ? {}
+    : Object.fromEntries(
+        Object.entries(optionsForUnresolvedModel ?? {}).filter(([key]) => !(key in state.seed)),
+      );
   for (const control of controls) {
     if (control.key in state.seed) continue;
     const value = state.remembered[control.key];
@@ -195,6 +243,7 @@ export function draftControlsRequest(
   form: DraftControlsForm,
 ): DraftControlsRequest | null {
   if (!form.provider || !form.cwd || form.provider !== state.provider) return null;
+  if (state.modelId !== undefined && state.modelId !== (form.modelId ?? null)) return null;
   const providerOptions = ownDraftOptions(state);
   return {
     provider: form.provider,

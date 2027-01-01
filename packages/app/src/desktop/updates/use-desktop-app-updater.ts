@@ -3,7 +3,6 @@ import {
   checkDesktopAppUpdate,
   formatVersionWithPrefix,
   installDesktopAppUpdate,
-  shouldShowDesktopUpdateSection,
   subscribeDesktopAppUpdateDownloadProgress,
   type DesktopAppUpdateCheckResult,
   type DesktopAppUpdateCheckIntent,
@@ -21,6 +20,7 @@ import {
   type DesktopAppUpdateStatus,
 } from "@/desktop/updates/desktop-app-updater";
 import { formatMessageTimestamp } from "@/utils/time";
+import { useDesktopRuntimeInfo } from "./runtime-info";
 
 export type { DesktopAppUpdateStatus };
 
@@ -83,6 +83,8 @@ function retainDownloadProgressSubscription(updater: DesktopAppUpdater): () => v
 
 export interface UseDesktopAppUpdaterReturn {
   isDesktopApp: boolean;
+  updatesSupported: boolean;
+  isLoadingRuntimeInfo: boolean;
   updateMode: DesktopUpdateMode;
   isLoadingSettings: boolean;
   status: DesktopAppUpdateStatus;
@@ -101,7 +103,7 @@ export interface UseDesktopAppUpdaterReturn {
 }
 
 export function useDesktopAppUpdater(): UseDesktopAppUpdaterReturn {
-  const isDesktopApp = shouldShowDesktopUpdateSection();
+  const { isDesktopApp, updatesSupported, isLoadingRuntimeInfo } = useDesktopRuntimeInfo();
   const { settings: desktopSettings, isLoading: isLoadingSettings } = useDesktopSettings();
   const releaseChannel = desktopSettings.releaseChannel;
   const updateMode = desktopSettings.updates.mode;
@@ -120,7 +122,7 @@ export function useDesktopAppUpdater(): UseDesktopAppUpdaterReturn {
 
   const checkForUpdates = useCallback(
     async (options: { intent?: DesktopAppUpdateCheckIntent; silent?: boolean } = {}) => {
-      if (!isDesktopApp) {
+      if (!updatesSupported) {
         return null;
       }
       return updater.checkForUpdates({
@@ -129,32 +131,32 @@ export function useDesktopAppUpdater(): UseDesktopAppUpdaterReturn {
         silent: options.silent,
       });
     },
-    [isDesktopApp, releaseChannel, updater],
+    [updatesSupported, releaseChannel, updater],
   );
 
   const installUpdate = useCallback(async () => {
-    if (!isDesktopApp) {
+    if (!updatesSupported) {
       return null;
     }
     return updater.installUpdate({ releaseChannel });
-  }, [isDesktopApp, releaseChannel, updater]);
+  }, [updatesSupported, releaseChannel, updater]);
 
   useEffect(() => {
-    if (!isDesktopApp) {
+    if (!updatesSupported) {
       return undefined;
     }
     return retainDownloadProgressSubscription(updater);
-  }, [isDesktopApp, updater]);
+  }, [updatesSupported, updater]);
 
   useEffect(() => {
-    if (!isDesktopApp || isLoadingSettings || updateMode === "off") {
+    if (!updatesSupported || isLoadingSettings || updateMode === "off") {
       return;
     }
     void checkForUpdates({ intent: "automatic", silent: true });
-  }, [checkForUpdates, isDesktopApp, isLoadingSettings, updateMode]);
+  }, [checkForUpdates, updatesSupported, isLoadingSettings, updateMode]);
 
   useEffect(() => {
-    if (!isDesktopApp || snapshot.status !== "pending" || updateMode === "off") {
+    if (!updatesSupported || snapshot.status !== "pending" || updateMode === "off") {
       return undefined;
     }
 
@@ -165,10 +167,12 @@ export function useDesktopAppUpdater(): UseDesktopAppUpdaterReturn {
     return () => {
       clearInterval(intervalId);
     };
-  }, [checkForUpdates, isDesktopApp, snapshot.status, updateMode]);
+  }, [checkForUpdates, updatesSupported, snapshot.status, updateMode]);
 
   return {
     isDesktopApp,
+    updatesSupported,
+    isLoadingRuntimeInfo,
     updateMode,
     isLoadingSettings,
     status: snapshot.status,

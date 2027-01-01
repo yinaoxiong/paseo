@@ -834,7 +834,13 @@ export function openAgentProfileForm(snapshot: AgentProfileFormSnapshot): AgentP
       resolvedOptions = resolved.options;
       answeredKeys = new Set(resolved.controls.map((control) => control.key));
       drawnKeys = new Set([...drawnKeys, ...answeredKeys]);
-      publish((current) => current);
+      // Retired visible choices are discarded, so changing models back cannot revive them.
+      // Options no control has drawn remain authored plugin/provider configuration.
+      publish((current) => ({
+        ...current,
+        options: withoutLostControls(current.options, drawnKeys, answeredKeys),
+        optionEdits: withoutLostControls(current.optionEdits, drawnKeys, answeredKeys),
+      }));
     },
     applyControlsUnavailable: (requestKey) => {
       if (requestKey !== state.controlsRequestKey) {

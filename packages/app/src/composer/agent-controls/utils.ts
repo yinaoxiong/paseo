@@ -1,5 +1,11 @@
-import type { AgentModelDefinition } from "@getpaseo/protocol/agent-types";
+import type {
+  AgentModelDefinition,
+  AgentOptionSelectControl,
+  ProviderOptions,
+} from "@getpaseo/protocol/agent-types";
+import { readSelectOption } from "@/agent-controls/option-controls";
 import { i18n } from "@/i18n/i18next";
+import type { TFunction } from "i18next";
 import { formatThinkingOptionLabel } from "@/agent-controls/labels";
 import {
   FAST_MODE_FEATURE_ID,
@@ -224,4 +230,17 @@ export function resolveAgentModelSelection(input: {
     selectedThinkingId,
     displayThinking,
   };
+}
+
+export function getControlValueLabel(
+  control: AgentOptionSelectControl,
+  options: ProviderOptions,
+  t: TFunction,
+): string {
+  const value = readSelectOption(control, options);
+  const label =
+    control.choices.find((choice) => choice.value === value)?.label ?? value ?? control.label;
+  const phase = control.status?.phase;
+  if (!phase || phase === "applied") return label;
+  return `${label} · ${t(`agentControls.featureStatus.${phase}`)}`;
 }

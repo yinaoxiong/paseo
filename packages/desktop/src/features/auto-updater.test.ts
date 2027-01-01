@@ -5,51 +5,53 @@ import path from "node:path";
 import { UUID } from "builder-util-runtime";
 import { describe, expect, it, vi } from "vitest";
 
-const { autoUpdaterMock, getAllWindowsMock, desktopSettingsMock } = vi.hoisted(() => {
-  const handlers = new Map<string, Set<(value: unknown) => void>>();
-  return {
-    getAllWindowsMock: vi.fn<() => unknown[]>(() => []),
-    desktopSettingsMock: {
-      mode: "automatic" as "automatic" | "notify" | "off",
-      error: null as Error | null,
-    },
-    autoUpdaterMock: {
-      handlers: {
-        get: (event: string) => (value: unknown) => {
-          for (const listener of handlers.get(event) ?? []) {
-            listener(value);
-          }
+const { autoUpdaterMock, getAllWindowsMock, desktopSettingsMock, appVersionMock, appPathMock } =
+  vi.hoisted(() => {
+    const handlers = new Map<string, Set<(value: unknown) => void>>();
+    return {
+      getAllWindowsMock: vi.fn<() => unknown[]>(() => []),
+      appVersionMock: vi.fn(() => "1.2.3"),
+      appPathMock: vi.fn(),
+      desktopSettingsMock: {
+        mode: "automatic" as "automatic" | "notify" | "off",
+        error: null as Error | null,
+      },
+      autoUpdaterMock: {
+        handlers: {
+          get: (event: string) => (value: unknown) => {
+            for (const listener of handlers.get(event) ?? []) listener(value);
+          },
         },
+        logger: {
+          debug: vi.fn(),
+          error: vi.fn((message: unknown) => console.error(message)),
+          info: vi.fn(),
+          warn: vi.fn(),
+        },
+        checkForUpdates: vi.fn(),
+        downloadUpdate: vi.fn(),
+        setFeedURL: vi.fn(),
+        on: vi.fn((event: string, handler: (value: unknown) => void) => {
+          let set = handlers.get(event);
+          if (!set) {
+            set = new Set();
+            handlers.set(event, set);
+          }
+          set.add(handler);
+        }),
+        removeListener: vi.fn((event: string, handler: (value: unknown) => void) => {
+          handlers.get(event)?.delete(handler);
+        }),
+        quitAndInstall: vi.fn(),
       },
-      logger: {
-        debug: vi.fn(),
-        error: vi.fn((message: unknown) => console.error(message)),
-        info: vi.fn(),
-        warn: vi.fn(),
-      },
-      checkForUpdates: vi.fn(),
-      downloadUpdate: vi.fn(),
-      setFeedURL: vi.fn(),
-      on: vi.fn((event: string, handler: (value: unknown) => void) => {
-        let set = handlers.get(event);
-        if (!set) {
-          set = new Set();
-          handlers.set(event, set);
-        }
-        set.add(handler);
-      }),
-      removeListener: vi.fn((event: string, handler: (value: unknown) => void) => {
-        handlers.get(event)?.delete(handler);
-      }),
-      quitAndInstall: vi.fn(),
-    },
-  };
-});
+    };
+  });
 
 vi.mock("electron", () => ({
   app: {
     // No userData path: update pacing has no state file here, so it paces nothing.
-    getPath: vi.fn(),
+    getPath: appPathMock,
+    getVersion: appVersionMock,
     isPackaged: true,
   },
   autoUpdater: undefined,
@@ -78,17 +80,83 @@ vi.mock("electron-updater", () => ({
   autoUpdater: autoUpdaterMock,
 }));
 
+// Keep the unit adapter from loading Electron's self-downloading Node entrypoint
+// through electron-log's CommonJS require. Native package smoke uses the real logger.
+vi.mock("electron-log/main", () => ({ default: { info: vi.fn() } }));
+
 import {
   checkForAppUpdate,
   createAppUpdateLifecycleLogger,
   downloadAndInstallUpdate,
+  installAppUpdateOnQuit,
+  isPersonalBuild,
   resolveStagingUserId,
   runElectronQuitAndInstall,
   shouldInstallAppUpdateOnQuit,
   shouldUseWindowProgressBar,
+  startAppUpdatePacing,
 } from "./auto-updater";
 
 describe("checkForAppUpdate", () => {
+  it("recognizes the packaged marker independently of the displayed version", () => {
+    expect(isPersonalBuild("0.18.2", true)).toBe(true);
+    expect(isPersonalBuild("0.18.2", false)).toBe(false);
+    expect(isPersonalBuild("0.18.2+personal.2", false)).toBe(true);
+    expect(isPersonalBuild("0.18.2-personal.2", false)).toBe(true);
+  });
+
+  it.each(["0.17.5+personal.1", "0.17.5-personal.1"])(
+    "keeps %s off upstream update feeds and installers",
+    async (currentVersion) => {
+      appPathMock.mockClear();
+      appVersionMock.mockReturnValueOnce(currentVersion);
+      autoUpdaterMock.checkForUpdates.mockClear();
+      autoUpdaterMock.downloadUpdate.mockClear();
+      autoUpdaterMock.quitAndInstall.mockClear();
+      const beforeQuit = vi.fn(async () => {});
+      await startAppUpdatePacing();
+      expect(appPathMock).not.toHaveBeenCalled();
+      expect(
+        await checkForAppUpdate({
+          currentVersion,
+          releaseChannel: "stable",
+          intent: "automatic",
+          autoDownload: true,
+        }),
+      ).toEqual({
+        hasUpdate: false,
+        readyToInstall: false,
+        downloading: false,
+        currentVersion,
+        latestVersion: currentVersion,
+        body: null,
+        date: null,
+        errorMessage: null,
+      });
+      expect(
+        (await checkForAppUpdate({ currentVersion, releaseChannel: "beta", intent: "manual" }))
+          .errorMessage,
+      ).toBe("Personal builds are updated manually from the fork's releases.");
+      expect(
+        await downloadAndInstallUpdate({ currentVersion, releaseChannel: "stable" }, beforeQuit),
+      ).toEqual({
+        installed: false,
+        version: null,
+        message: "Personal builds are updated manually from the fork's releases.",
+      });
+      expect(
+        await installAppUpdateOnQuit({
+          currentVersion,
+          releaseChannel: "stable",
+          signal: new AbortController().signal,
+        }),
+      ).toBe(false);
+      expect(autoUpdaterMock.checkForUpdates).not.toHaveBeenCalled();
+      expect(autoUpdaterMock.downloadUpdate).not.toHaveBeenCalled();
+      expect(autoUpdaterMock.quitAndInstall).not.toHaveBeenCalled();
+      expect(beforeQuit).not.toHaveBeenCalled();
+    },
+  );
   it("treats an unpublished channel manifest as an unavailable update", async () => {
     const error = Object.assign(new Error("Cannot find latest-mac.yml"), {
       code: "ERR_UPDATER_CHANNEL_FILE_NOT_FOUND",

@@ -4,7 +4,7 @@ import { hideDeveloperToasts } from "./developer-ui.mjs";
 import { DEV_METRO_SETUP_TIMEOUT_MS, startMetroServer } from "./global-setup";
 import { startOutdatedDaemon, type OutdatedDaemon } from "./helpers/daemon-update";
 import { blockDeveloperDaemon } from "./helpers/developer-daemon";
-import { startE2EWorker } from "./helpers/e2e-worker";
+import { startE2EWorker, type E2EWorker } from "./helpers/e2e-worker";
 import { getE2EDaemonPort } from "./helpers/daemon-port";
 import { buildCreateAgentPreferences, buildSeededHost } from "./helpers/daemon-registry";
 import { startIsolatedHostDaemon, type IsolatedHostDaemon } from "./helpers/isolated-host-daemon";
@@ -20,6 +20,23 @@ const EXTRA_HOSTS_KEY = "@paseo:e2e-extra-hosts";
 
 interface TrackedProjectPickerFixture extends ProjectPickerFixture {
   rememberProjectId: (projectId: string) => void;
+}
+
+export async function connectWorkerClientForOwnership(client: SeedDaemonClient): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      client.connect(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("E2E ownership client did not reconnect within 15000ms")),
+          15_000,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 // Test setup is wired through an `auto: true` fixture rather than `test.beforeEach`.
@@ -44,7 +61,7 @@ const daemonTest = metroTest.extend<
     e2eDaemonEnvironment: Record<string, string>;
     e2eForkProviders: string[];
     e2eInjectPaseoTools: boolean;
-    e2eWorker: void;
+    e2eWorker: E2EWorker;
     e2eWorkerClient: SeedDaemonClient;
   }
 >({
@@ -66,7 +83,7 @@ const daemonTest = metroTest.extend<
         isolateHome: workerInfo.project.name !== "real-provider",
       });
       try {
-        await provide();
+        await provide(worker);
       } finally {
         await worker.close();
       }
@@ -87,12 +104,15 @@ const daemonTest = metroTest.extend<
   ],
   projectOwnership: [
     async ({ e2eWorkerClient }, provide, testInfo) => {
+      await connectWorkerClientForOwnership(e2eWorkerClient);
       const before = new Set(
         (await e2eWorkerClient.fetchWorkspaces()).entries.map((workspace) => workspace.projectId),
       );
 
       await provide();
 
+      // Tests may restart their owned daemon without replacing this worker client.
+      await connectWorkerClientForOwnership(e2eWorkerClient);
       const leaked = [
         ...new Set(
           (await e2eWorkerClient.fetchWorkspaces()).entries.map((workspace) => workspace.projectId),

@@ -52,6 +52,31 @@ describe("staged provider switch store", () => {
     });
   });
 
+  it("drops the previous model preference before a staged switch is sent", () => {
+    const store = useStagedProviderSwitchStore.getState();
+    const options = store.stage("srv", "chat", {
+      provider: "codex",
+      model: "first",
+      modeId: null,
+      thinkingOptionId: null,
+      remembered: { fast_mode: true },
+    });
+    options.applyResolved({
+      provider: "codex",
+      requestKey: "codex-first",
+      controls: [{ type: "toggle", key: "fast_mode", label: "Fast" }],
+      options: { fast_mode: true },
+    });
+    expect(captureStagedProviderSwitch("srv", "chat")?.snapshot.providerOptions).toEqual({
+      fast_mode: true,
+    });
+
+    store.patch("srv", "chat", { model: "second" });
+    const sent = captureStagedProviderSwitch("srv", "chat")?.snapshot;
+    expect(sent?.model).toBe("second");
+    expect(sent?.providerOptions).toEqual({});
+  });
+
   it("does not mistake controls arriving after send for a new selection", () => {
     const store = useStagedProviderSwitchStore.getState();
     const model = store.stage("srv", "chat", {

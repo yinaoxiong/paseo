@@ -4,7 +4,11 @@ import type {
   AgentProvider,
   ProviderSnapshotEntry,
 } from "@getpaseo/protocol/agent-types";
-import type { ScheduleCadence, ScheduleSummary } from "@getpaseo/protocol/schedule/types";
+import type {
+  ScheduleCadence,
+  ScheduleSummary,
+  UpdateScheduleNewAgentConfig,
+} from "@getpaseo/protocol/schedule/types";
 import type { FormPreferences } from "@/create-agent-preferences/preferences";
 import { formatThinkingOptionLabel } from "@/agent-controls/labels";
 import {
@@ -29,6 +33,26 @@ import { buildProviderDefinitions } from "@/utils/provider-definitions";
 import { shortenPath } from "@/utils/shorten-path";
 import { normalizeScheduleFormCadence } from "./schedule-cadence-options";
 import { PROJECT_OPTION_PREFIX, type ScheduleProjectTarget } from "./schedule-project-targets";
+
+/** Keep unexposed settings out of ordinary App edits; the daemon resets them on identity changes. */
+function buildScheduleAgentUpdate(
+  state: ScheduleFormState,
+  modified: UserModifiedFields,
+): UpdateScheduleNewAgentConfig {
+  return {
+    ...(modified.provider ? { provider: state.selectedProvider ?? undefined } : {}),
+    ...(modified.model ? { model: state.selectedModel || null } : {}),
+    ...(modified.modeId ? { modeId: state.selectedMode || null } : {}),
+    ...(modified.thinkingOptionId
+      ? { thinkingOptionId: state.selectedThinkingOptionId || null }
+      : {}),
+    cwd: state.workingDir.trim(),
+    ...(state.submitArchiveOnFinish !== undefined
+      ? { archiveOnFinish: state.submitArchiveOnFinish }
+      : {}),
+    ...(state.submitIsolation !== undefined ? { isolation: state.submitIsolation } : {}),
+  };
+}
 
 export interface ScheduleFormDisplay {
   label: string;
@@ -121,6 +145,7 @@ export interface ScheduleFormState {
 
 export interface ScheduleFormModel {
   getState: () => ScheduleFormState;
+  getAgentUpdate: () => UpdateScheduleNewAgentConfig;
   subscribe: (listener: () => void) => () => void;
   close: () => void;
   applyHosts: (hosts: readonly ScheduleFormHost[]) => void;
@@ -947,6 +972,7 @@ export function openScheduleForm(snapshot: ScheduleFormSnapshot): ScheduleFormMo
 
   return {
     getState: () => state,
+    getAgentUpdate: () => buildScheduleAgentUpdate(state, userModified),
     subscribe(listener) {
       if (closed) {
         return () => {};

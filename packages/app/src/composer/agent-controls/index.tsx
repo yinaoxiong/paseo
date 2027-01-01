@@ -46,6 +46,7 @@ import {
 } from "@/composer/agent-mutations";
 import { resolveProviderDefinition } from "@/utils/provider-definitions";
 import { mergeProviderPreferences, useFormPreferences } from "@/hooks/use-form-preferences";
+import { commitProviderOptions } from "@/create-agent-preferences/preferences";
 import {
   AgentModeControl,
   useAgentModeCycleShortcut,
@@ -1747,37 +1748,43 @@ function useAgentControlFullModel({
     ],
   );
 
+  const persistLiveOption = useCallback(
+    (provider: AgentProvider, key: string, value: unknown) =>
+      updatePreferences((current) =>
+        commitProviderOptions({
+          preferences: current,
+          provider,
+          modelId: activeModelId,
+          options: { [key]: value },
+        }),
+      ).catch((error) => {
+        console.warn("[AgentControls] persist option preference failed", error);
+      }),
+    [activeModelId, updatePreferences],
+  );
+
   const handleSetOption = useCallback(
     (key: string, value: unknown) => {
       if (!client || !agentProvider) {
         return;
       }
-      void updatePreferences((current) =>
-        mergeProviderPreferences({
-          preferences: current,
-          provider: agentProvider,
-          updates: {
-            options: {
-              [key]: value,
-            },
-          },
-        }),
-      ).catch((error) => {
-        console.warn("[AgentControls] persist option preference failed", error);
-      });
       void setLiveAgentOptions({
         serverId,
         agentId,
         patch: { [key]: value },
         expectedProvider: agentProvider,
       })
-        .then((notice) => showProviderNoticeToast(toast, notice))
+        .then((notice) => {
+          showProviderNoticeToast(toast, notice);
+          void persistLiveOption(agentProvider, key, value);
+          return undefined;
+        })
         .catch((error) => {
           console.warn("[AgentControls] setAgentOptions failed", error);
           toast.error(toErrorMessage(error));
         });
     },
-    [agentId, agentProvider, client, serverId, toast, updatePreferences],
+    [agentId, agentProvider, client, persistLiveOption, serverId, toast],
   );
 
   const liveOptionControls = useAgentOptionControls(agent, handleSetOption);

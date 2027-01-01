@@ -68,6 +68,7 @@ interface CapturedSwitch {
   snapshot: StagedProviderSwitch;
   draft: SwitchDraft;
   edits: ProviderOptions;
+  editRevision: number;
 }
 
 interface StagedProviderSwitchState {
@@ -101,6 +102,7 @@ export const useStagedProviderSwitchStore = create<StagedProviderSwitchState>((s
     const key = stagedKey(serverId, agentId);
     const options = openDraftOptions({
       provider: draft.provider,
+      modelId: draft.model,
       seed: "providerOptions" in draft ? draft.providerOptions : undefined,
     });
     if ("remembered" in draft) options.setRemembered(draft.remembered);
@@ -115,6 +117,9 @@ export const useStagedProviderSwitchStore = create<StagedProviderSwitchState>((s
       const key = stagedKey(serverId, agentId);
       const current = state.stagedByKey.get(key);
       if (!current) return state;
+      if (changes.model !== undefined && changes.model !== current.model) {
+        current.options.observeModel(changes.model);
+      }
       return { stagedByKey: new Map(state.stagedByKey).set(key, { ...current, ...changes }) };
     }),
 
@@ -157,7 +162,10 @@ export const useStagedProviderSwitchStore = create<StagedProviderSwitchState>((s
     set((state) => {
       const key = stagedKey(serverId, agentId);
       const current = state.stagedByKey.get(key);
-      if (current !== sentDraft.draft || current.options.getState().edits !== sentDraft.edits) {
+      if (
+        current !== sentDraft.draft ||
+        current.options.getState().editRevision !== sentDraft.editRevision
+      ) {
         return state;
       }
       const next = new Map(state.stagedByKey);
@@ -236,6 +244,7 @@ export function captureStagedProviderSwitch(
     snapshot: { ...selection, providerOptions: ownDraftOptions(state) ?? {} },
     draft,
     edits: state.edits,
+    editRevision: state.editRevision,
   };
 }
 

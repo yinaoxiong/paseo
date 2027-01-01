@@ -10,7 +10,11 @@ import {
 } from "@/agent-controls/draft-options-model";
 import type { ComposerOptionControls } from "@/agent-controls/option-controls";
 import { useHostQuery } from "@/data/host-query";
-import { mergeProviderPreferences, useFormPreferences } from "./use-form-preferences";
+import { useFormPreferences } from "./use-form-preferences";
+import {
+  commitProviderOptions,
+  readRememberedProviderOptions,
+} from "@/create-agent-preferences/preferences";
 
 /**
  * Adapter between a draft's options model and the screen: it sends the model's complete options
@@ -40,22 +44,37 @@ export function useDraftProviderOptions(input: {
     initialOptions,
   } = input;
   const [formModel] = useState(() =>
-    openDraftOptions({ provider, seed: initialOptions, currentProvider: getProvider }),
+    openDraftOptions({
+      provider,
+      modelId: modelId ?? null,
+      seed: initialOptions,
+      currentProvider: getProvider,
+    }),
   );
   const model = input.model ?? formModel;
   const state = useSyncExternalStore(model.subscribe, model.getState, model.getState);
   const { preferences, updatePreferences } = useFormPreferences();
   const normalizedCwd = cwd?.trim() || "";
-  const persisted = preferences.providerPreferences?.[provider ?? ""]?.options;
+  const persisted = readRememberedProviderOptions(preferences, provider, modelId);
 
   useEffect(() => {
     if (model === formModel) model.observeProvider(provider);
-  }, [formModel, model, provider]);
-  useEffect(() => {
-    if (model === formModel) model.setRemembered(persisted ?? {});
-  }, [formModel, model, persisted]);
+    model.observeModel(modelId ?? null);
+    model.setRemembered(persisted ?? {});
+  }, [formModel, model, modelId, persisted, provider]);
 
-  const ownOptions = ownDraftOptions(state);
+  // A submit can precede the new model's controls. Exact model preferences
+  // still belong to that submission, and the daemon resolves their validity.
+  const modelKey = modelId?.trim();
+  const exactOptions =
+    provider && state.provider === provider && modelKey
+      ? preferences.providerPreferences?.[provider]?.optionsByModel
+      : undefined;
+  const unresolvedOptions =
+    modelKey && exactOptions && Object.hasOwn(exactOptions, modelKey)
+      ? exactOptions[modelKey]
+      : undefined;
+  const ownOptions = ownDraftOptions(state, unresolvedOptions);
   const draftConfig = useMemo(
     () =>
       draftControlsRequest(state, {
@@ -95,31 +114,39 @@ export function useDraftProviderOptions(input: {
       if (payload.error) {
         throw new Error(payload.error);
       }
-      return { controls: payload.controls ?? [], options: payload.options ?? {} };
+      return {
+        provider: draftConfig.provider,
+        requestKey,
+        controls: payload.controls ?? [],
+        options: payload.options ?? {},
+      };
     },
   });
 
   useEffect(() => {
-    if (provider && data) model.applyResolved({ provider, requestKey, ...data });
+    if (!provider || !data || data.provider !== provider || data.requestKey !== requestKey) return;
+    model.applyResolved(data);
   }, [data, model, provider, requestKey]);
 
   // An edit belongs to the provider the form has now, even before the render that shows it.
   const setOption = useCallback(
     (key: string, value: unknown) => {
-      model.setOption(key, value);
       const current = getProvider();
-      if (!current) return;
+      if (!current || current !== provider || model.getState().modelId !== (modelId ?? null))
+        return;
+      model.setOption(key, value);
       void updatePreferences((stored) =>
-        mergeProviderPreferences({
+        commitProviderOptions({
           preferences: stored,
           provider: current,
-          updates: { options: { [key]: value } },
+          modelId,
+          options: { [key]: value },
         }),
       ).catch((error) => {
         console.warn("[useDraftProviderOptions] persist option preference failed", error);
       });
     },
-    [getProvider, model, updatePreferences],
+    [getProvider, model, modelId, provider, updatePreferences],
   );
 
   const view = viewDraftOptions(state, { provider, requestKey });

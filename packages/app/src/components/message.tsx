@@ -117,7 +117,7 @@ interface UserMessageProps {
   message: string;
   images?: UserMessageImageAttachment[];
   attachments?: AgentAttachment[];
-  timestamp: number;
+  timestamp?: number;
   capabilities?: AgentCapabilityFlags;
   client?: DaemonClient | null;
   isFirstInGroup?: boolean;
@@ -486,7 +486,7 @@ function UserMessageBody({
   const showTrailingRow = !isPending && hasContent && (revealsWithoutHover || isHovered);
   const showRewind = canRewindUserMessage(capabilities, messageId, hasContent);
   const formattedTimestamp = useMemo(
-    () => formatMessageTimestamp(new Date(timestamp)),
+    () => (timestamp === undefined ? null : formatMessageTimestamp(new Date(timestamp))),
     [timestamp],
   );
 
@@ -537,9 +537,11 @@ function UserMessageBody({
           pointerEvents={showTrailingRow ? "auto" : "none"}
           testID="user-message-trailing-row"
         >
-          <Text style={userMessageStylesheet.timestampText} testID="user-message-timestamp">
-            {formattedTimestamp}
-          </Text>
+          {formattedTimestamp !== null ? (
+            <Text style={userMessageStylesheet.timestampText} testID="user-message-timestamp">
+              {formattedTimestamp}
+            </Text>
+          ) : null}
           {showRewind ? (
             <UserMessageRewindMenu
               serverId={serverId}
@@ -726,7 +728,7 @@ export const AssistantTurnFooter = memo(function AssistantTurnFooter({
     [durationMs, t],
   );
   const timestampLabel = useMemo(
-    () => (completedAt ? formatMessageTimestamp(completedAt) : ""),
+    () => (completedAt && completedAt.getTime() > 0 ? formatMessageTimestamp(completedAt) : ""),
     [completedAt],
   );
 

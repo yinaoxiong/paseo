@@ -99,7 +99,10 @@ import { getExternalProtocolApprovalsHandle } from "@/external-protocol";
 import { IntegrationsSection } from "@/desktop/components/integrations-section";
 import { isElectronRuntime } from "@/desktop/host";
 import { useDesktopSettings, type DesktopUpdateMode } from "@/desktop/settings/desktop-settings";
-import { useDesktopAppUpdater } from "@/desktop/updates/use-desktop-app-updater";
+import {
+  useDesktopAppUpdater,
+  type UseDesktopAppUpdaterReturn,
+} from "@/desktop/updates/use-desktop-app-updater";
 import {
   buildNightlyChangesUrl,
   formatVersionWithPrefix,
@@ -108,6 +111,8 @@ import {
 } from "@/desktop/updates/desktop-updates";
 import { buildBugReportUrl } from "@/utils/bug-report";
 import { formatNightlyBuildDetails, resolveAppVersion } from "@/utils/app-version";
+
+import { useDesktopRuntimeInfo } from "@/desktop/updates/runtime-info";
 import { openChangelog } from "@/changelog";
 import { useAppDiagnosticStore } from "@/diagnostics/store";
 import { settingsStyles } from "@/styles/settings";
@@ -710,6 +715,26 @@ function confirmNightly(t: TFunction): Promise<boolean> {
 }
 
 function DesktopAppUpdateRow() {
+  const { t, i18n } = useTranslation();
+  const updater = useDesktopAppUpdater();
+  if (!updater.isDesktopApp) return null;
+  if (updater.updatesSupported) return <SupportedDesktopUpdateRows updater={updater} />;
+
+  const manualHint =
+    i18n.resolvedLanguage === "zh-CN"
+      ? "请从发布页面手动更新桌面应用。"
+      : "Update the desktop app manually from a release package.";
+  return (
+    <View style={settingsStyles.rowBorder}>
+      <SettingsRow
+        label={t("settings.about.updates.label")}
+        hint={updater.isLoadingRuntimeInfo ? t("common.states.loading") : manualHint}
+      />
+    </View>
+  );
+}
+
+function SupportedDesktopUpdateRows({ updater }: { updater: UseDesktopAppUpdaterReturn }) {
   const { t } = useTranslation();
   const { settings, updateSettings } = useSettings();
   const {
@@ -719,7 +744,6 @@ function DesktopAppUpdateRow() {
   } = useDesktopSettings();
   const updateMode = desktopSettings.updates.mode;
   const {
-    isDesktopApp,
     status,
     statusText,
     availableUpdate,
@@ -729,24 +753,21 @@ function DesktopAppUpdateRow() {
     isInstalling,
     checkForUpdates,
     installUpdate,
-  } = useDesktopAppUpdater();
+  } = updater;
 
   useFocusEffect(
     useCallback(() => {
-      if (!isDesktopApp || isLoadingDesktopSettings || updateMode === "off") {
+      if (isLoadingDesktopSettings || updateMode === "off") {
         return undefined;
       }
       void checkForUpdates({ intent: "automatic", silent: true });
       return undefined;
-    }, [checkForUpdates, isDesktopApp, isLoadingDesktopSettings, updateMode]),
+    }, [checkForUpdates, isLoadingDesktopSettings, updateMode]),
   );
 
   const handleCheckForUpdates = useCallback(() => {
-    if (!isDesktopApp) {
-      return;
-    }
     void checkForUpdates();
-  }, [checkForUpdates, isDesktopApp]);
+  }, [checkForUpdates]);
 
   const handleReleaseChannelChange = useCallback(
     (releaseChannel: EffectiveSettings["releaseChannel"]) => {
@@ -813,10 +834,6 @@ function DesktopAppUpdateRow() {
       : null;
 
   const handleInstallUpdate = useCallback(() => {
-    if (!isDesktopApp) {
-      return;
-    }
-
     void confirmDialog(getUpdateConfirmDialogCopy(t, isUpdateReady))
       .then((confirmed) => {
         if (!confirmed) {
@@ -832,7 +849,7 @@ function DesktopAppUpdateRow() {
           t("settings.about.updates.alertMessage"),
         );
       });
-  }, [installUpdate, isDesktopApp, isUpdateReady, t]);
+  }, [installUpdate, isUpdateReady, t]);
 
   const updatesHint = useMemo(
     () => (
@@ -856,10 +873,6 @@ function DesktopAppUpdateRow() {
     ),
     [downloadPercent, readyUpdateVersion, statusText, t],
   );
-
-  if (!isDesktopApp) {
-    return null;
-  }
 
   return (
     <>
@@ -1533,7 +1546,7 @@ function SettingsScreenContent({ view, onContentLayout }: SettingsScreenProps) {
   const [playbackTestResult, setPlaybackTestResult] = useState<string | null>(null);
   const isDesktopApp = isElectronRuntime();
   const hardwareKeyboardPresent = useHardwareKeyboardPresent();
-  const appVersion = resolveAppVersion();
+  const { appVersion } = useDesktopRuntimeInfo();
   const appVersionText = formatVersionWithPrefix(appVersion);
   const nightlyBuildDetails = formatNightlyBuildDetails();
   const isCompactLayout = useIsCompactFormFactor();

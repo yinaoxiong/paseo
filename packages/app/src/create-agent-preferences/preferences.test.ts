@@ -4,6 +4,8 @@ import {
   applyAgentProfilePreferences,
   mergeCreateAgentSelectionPreferences,
   mergeProviderPreferences,
+  commitProviderOptions,
+  readRememberedProviderOptions,
   parseFormPreferences,
 } from "./preferences";
 import { FakeCreateAgentPreferenceStorage } from "./test-utils/fake-preference-storage";
@@ -113,7 +115,7 @@ describe("create agent preferences", () => {
           model: "gpt-5.5",
           mode: "full-access",
           thinkingByModel: { "gpt-5.5": "high" },
-          options: { service_tier: "fast" },
+          optionsByModel: { "gpt-5.5": { service_tier: "fast" } },
         },
       },
     });
@@ -191,7 +193,11 @@ describe("create agent preferences", () => {
       provider: "mock",
       providerPreferences: {
         pi: { model: "anthropic/sonnet" },
-        mock: { model: "one-minute-stream", mode: "approval-test", options: {} },
+        mock: {
+          model: "one-minute-stream",
+          mode: "approval-test",
+          optionsByModel: { "one-minute-stream": {} },
+        },
       },
     });
   });
@@ -347,5 +353,42 @@ describe("create agent preferences", () => {
 
   it("rejects an unknown launch target kind as invalid stored preferences", () => {
     expect(parseFormPreferences({ launchTarget: { kind: "shell" } })).toEqual({});
+  });
+});
+
+describe("model-scoped option preferences", () => {
+  it("retains legacy defaults and writes explicit selections only to their provider and model", () => {
+    const preferences = parseFormPreferences({
+      providerPreferences: {
+        codex: { featureValues: { fast_mode: true, context_window: "500000" } },
+        cursor: { options: { context: "256k" } },
+      },
+    });
+    const selectedA = commitProviderOptions({
+      preferences,
+      provider: "codex",
+      modelId: "deep",
+      options: { context_window: "872000" },
+    });
+    const selectedB = commitProviderOptions({
+      preferences: selectedA,
+      provider: "codex",
+      modelId: "fast",
+      options: { context_window: "default" },
+    });
+    const restored = parseFormPreferences(JSON.parse(JSON.stringify(selectedB)));
+    expect(readRememberedProviderOptions(restored, "codex", "deep")).toEqual({
+      service_tier: "fast",
+      context_window: "872000",
+    });
+    expect(readRememberedProviderOptions(restored, "codex", "fast")).toEqual({
+      service_tier: "fast",
+      context_window: "default",
+    });
+    expect(readRememberedProviderOptions(restored, "codex", "new")).toEqual({
+      service_tier: "fast",
+      context_window: "500000",
+    });
+    expect(readRememberedProviderOptions(restored, "cursor", "fast")).toEqual({ context: "256k" });
   });
 });

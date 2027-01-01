@@ -17,7 +17,11 @@ import {
   type ComposerControlSurface,
 } from "@/composer/agent-controls/composer-control";
 import type { ComposerControlPresentation } from "@/composer/agent-controls/layout";
-import { getAgentControlHintKey, getFeatureHighlightColor } from "@/composer/agent-controls/utils";
+import {
+  getAgentControlHintKey,
+  getFeatureHighlightColor,
+  getControlValueLabel,
+} from "@/composer/agent-controls/utils";
 
 import { useActionHandler } from "@/actions";
 import { useShortcutKeys } from "@/keyboard";
@@ -69,6 +73,8 @@ function toFeatureItem(
     type: "select",
     tooltip: getControlTooltip(control),
     value: readSelectOption(control, options),
+    displayValue: getControlValueLabel(control, options, t),
+    statusMessage: control.status?.message,
     choices: control.choices,
     iconOnly,
     onChange: (value) => onSetOption(control.key, value),

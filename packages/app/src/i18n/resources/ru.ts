@@ -353,6 +353,7 @@ export const ru: TranslationResources = {
     },
   },
   agentControls: {
+    featureStatus: { pending: "Pending", applying: "Applying", error: "Failed" },
     provider: {
       fallback: "Провайдер",
       select: "Выбрать провайдера агента",

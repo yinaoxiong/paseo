@@ -102,9 +102,15 @@ export function buildAgentRoute(
 export async function openAgentRoute(
   page: Page,
   input: { workspaceId: string; agentId: string },
-  serverId?: string,
+  serverIdOrBaseUrl?: string,
 ): Promise<void> {
-  await page.goto(buildAgentRoute(input.workspaceId, input.agentId, serverId), {
+  const isUrl = Boolean(serverIdOrBaseUrl && /^https?:\/\//.test(serverIdOrBaseUrl));
+  const route = buildAgentRoute(
+    input.workspaceId,
+    input.agentId,
+    isUrl ? undefined : serverIdOrBaseUrl,
+  );
+  await page.goto(isUrl ? new URL(route, serverIdOrBaseUrl).href : route, {
     waitUntil: "commit",
   });
   await page.waitForURL(

@@ -490,24 +490,47 @@ function ModelSelectorTrigger({
       chevron={showCaret === false ? null : undefined}
       tooltip={tooltip}
     >
-      {selectedProvider.trim().length > 0 ? (
-        <View style={toolbar ? styles.toolbarGlyph : styles.glyph}>
-          <ModelProviderGlyph
-            provider={selectedProvider}
-            serverId={serverId}
-            size={toolbar?.glyph.size ?? ICON_SIZE.md}
-            strokeWidth={toolbar?.glyph.strokeWidth}
-            tone={toolbar?.glyph.tone}
-          />
-        </View>
-      ) : null}
-      <Text style={styles.triggerText} numberOfLines={1} ellipsizeMode="tail">
-        {labels.triggerLabel}
-      </Text>
+      <ModelSelectorValue
+        provider={selectedProvider}
+        serverId={serverId}
+        toolbarGlyph={toolbar?.glyph}
+        label={labels.triggerLabel}
+      />
     </ComboboxTrigger>
   );
 }
 
+/** Shared model footer content. The readonly host has no selector, menu or model action. */
+function ModelSelectorValue({
+  provider,
+  serverId,
+  toolbarGlyph,
+  label,
+}: {
+  provider: string;
+  serverId: string | null;
+  toolbarGlyph?: ToolbarGlyph;
+  label: string;
+}) {
+  return (
+    <>
+      {provider.trim().length > 0 ? (
+        <View style={toolbarGlyph ? styles.toolbarGlyph : styles.glyph}>
+          <ModelProviderGlyph
+            provider={provider}
+            serverId={serverId}
+            size={toolbarGlyph?.size ?? ICON_SIZE.md}
+            strokeWidth={toolbarGlyph?.strokeWidth}
+            tone={toolbarGlyph?.tone}
+          />
+        </View>
+      ) : null}
+      <Text style={styles.triggerText} numberOfLines={1} ellipsizeMode="tail">
+        {label}
+      </Text>
+    </>
+  );
+}
 const styles = StyleSheet.create((theme) => ({
   sheetBody: {
     paddingHorizontal: 0,

@@ -171,10 +171,12 @@ function useEditDiffLines(detail: Extract<ToolCallDetail, { type: "edit" }>): Di
 interface ShellDetailProps {
   command: string;
   output: string | null | undefined;
+  cwd?: string;
+  exitCode?: number | null;
   ds: DetailStyles;
 }
 
-function ShellDetailSection({ command, output, ds }: ShellDetailProps) {
+function ShellDetailSection({ command, output, cwd, exitCode, ds }: ShellDetailProps) {
   const normalizedCommand = command.replace(/\n+$/, "");
   const commandOutput = (output ?? "").replace(/^\n+/, "");
   const hasOutput = commandOutput.length > 0;
@@ -196,9 +198,11 @@ function ShellDetailSection({ command, output, ds }: ShellDetailProps) {
           >
             <View style={styles.codeLine} dataSet={CODE_SURFACE_DATASET}>
               <Text selectable style={styles.scrollText}>
+                {cwd ? `cwd: ${cwd}\n\n` : ""}
                 <Text style={styles.shellPrompt}>$ </Text>
                 {normalizedCommand}
                 {hasOutput ? `\n\n${commandOutput}` : ""}
+                {exitCode !== undefined && exitCode !== null ? `\n\nexit: ${exitCode}` : ""}
               </Text>
             </View>
           </ScrollView>
@@ -484,7 +488,14 @@ function buildDetailSections(
   if (!detail) return [];
   if (detail.type === "shell") {
     return [
-      <ShellDetailSection key="shell" command={detail.command} output={detail.output} ds={ds} />,
+      <ShellDetailSection
+        key="shell"
+        command={detail.command}
+        output={detail.output}
+        cwd={detail.cwd}
+        exitCode={detail.exitCode}
+        ds={ds}
+      />,
     ];
   }
   if (detail.type === "worktree_setup" || detail.type === "sub_agent") return [];

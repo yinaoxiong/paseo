@@ -137,6 +137,15 @@ function HomeBlock({
       ) : undefined,
     [block],
   );
+  const sectionTrailing = useMemo(() => {
+    if (block.kind !== "pills" && block.kind !== "radioList") return undefined;
+    const statusBadge = selectStatusBadge(block.item);
+    return statusBadge ? (
+      <Text style={styles.sliderValue} numberOfLines={1}>
+        {statusBadge}
+      </Text>
+    ) : undefined;
+  }, [block]);
   switch (block.kind) {
     case "slider":
       return (
@@ -151,11 +160,15 @@ function HomeBlock({
         <SettingsSection
           title={block.item.title}
           leading={sectionLeading}
+          trailing={sectionTrailing}
           flush
           style={styles.block}
           testID={block.item.testID ? `${block.item.testID}-section` : undefined}
         >
           <SettingsCard>
+            {block.item.statusMessage ? (
+              <Text style={styles.statusMessage}>{block.item.statusMessage}</Text>
+            ) : null}
             <PillsControl item={block.item} disabled={disabled} />
           </SettingsCard>
         </SettingsSection>
@@ -165,11 +178,15 @@ function HomeBlock({
         <SettingsSection
           title={block.item.title}
           leading={sectionLeading}
+          trailing={sectionTrailing}
           flush
           style={styles.block}
           testID={block.item.testID ? `${block.item.testID}-section` : undefined}
         >
           <SettingsCard testID={block.item.testID}>
+            {block.item.statusMessage ? (
+              <Text style={styles.statusMessage}>{block.item.statusMessage}</Text>
+            ) : null}
             {block.item.choices.map((choice) => (
               <SelectChoiceRow
                 key={choice.value}
@@ -339,12 +356,21 @@ function ControlRow({
   );
 }
 
-function selectValueLabel(item: SelectItem): string {
+function plainSelectValueLabel(item: SelectItem): string {
   return (
     item.choices.find((choice) => choice.value === item.value)?.label ??
     item.valueLabel ??
     item.title
   );
+}
+
+function selectValueLabel(item: SelectItem): string {
+  return item.displayValue ?? plainSelectValueLabel(item);
+}
+
+function selectStatusBadge(item: SelectItem): string | null {
+  if (!item.displayValue) return null;
+  return item.displayValue !== plainSelectValueLabel(item) ? item.displayValue : null;
 }
 
 /** One choice of a select, picked in place. */
@@ -659,6 +685,13 @@ const styles = StyleSheet.create((theme) => ({
     marginLeft: theme.spacing[3],
     color: theme.colors.foregroundMuted,
     fontSize: theme.fontSize.base,
+  },
+  statusMessage: {
+    color: theme.colors.foregroundMuted,
+    fontSize: theme.fontSize.sm,
+    paddingHorizontal: theme.spacing[4],
+    paddingTop: theme.spacing[2],
+    paddingBottom: theme.spacing[1],
   },
   radioRow: {
     minHeight: TOUCH_TARGET,

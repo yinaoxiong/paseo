@@ -189,6 +189,7 @@ describe("app diagnostics report", () => {
         `tcp://secret.example.test:6767?invite=inv_query_secret`,
         `{"invite":"inv_json_secret"}`,
         `https://app.paseo.sh/#offer=secretOfferPayloadWithInvite`,
+        "paseo-personal://personal-pairing-token",
       ].join("\n"),
       [host],
     );
@@ -210,6 +211,9 @@ describe("app diagnostics report", () => {
     expect(redacted).not.toContain("json-route-secret");
     expect(redacted).not.toContain("json-secret-b64url");
     expect(redacted).not.toContain(`preimage.v1.${"A".repeat(43)}`);
+
+    expect(redacted).not.toContain("personal-pairing-token");
+    expect(redacted).toContain("paseo-personal://[redacted]");
   });
 
   test("says which request the host refused and with what code", () => {

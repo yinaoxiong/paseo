@@ -8,6 +8,7 @@ const {
   getAppConfigVersion,
   getFdroidVersionCodes,
   getNativeReleaseVersion,
+  getPersonalNativeReleaseVersion,
   getNightlyNativeBuildNumber,
 } = require("./native-release-version");
 
@@ -65,6 +66,14 @@ describe("native release version", () => {
       appVersion: "0.2.6",
       androidVersionCode: 2006,
       iosBuildNumber: "2006002",
+    });
+  });
+
+  it("derives personal native versions from an upstream stable release and revision", () => {
+    expect(getPersonalNativeReleaseVersion("0.22.1", 1)).toEqual({
+      appVersion: "0.22.1",
+      androidVersionCode: 22001001,
+      iosBuildNumber: "22001001",
     });
   });
 

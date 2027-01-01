@@ -2,6 +2,7 @@ import { parseMarkdown } from "react-native-enriched-markdown/src/web/parseMarkd
 import type { ASTNode } from "react-native-enriched-markdown/src/web/types";
 import { describe, expect, it } from "vitest";
 
+import { androidMarkdownReply } from "../../../e2e/mobile/android-release/markdown-fixture";
 import { normalizeMarkdownHtml } from "./html";
 import { adaptMarkdownMath, findBlockMathSpans, scanMarkdownMath } from "./math";
 import { prepareMarkdownSource } from "./source";
@@ -441,6 +442,21 @@ describe("math source adaptation — valid inline and display math", () => {
       normalizeMarkdownHtml("<details><summary>Proof</summary>\n\n$a < b > c$\n</details>"),
     ).toBe("**Proof**\n\n\n\n$a < b > c$\n");
   });
+});
+
+it("parses the manual Android QA reply with a wide display formula", async () => {
+  const ast = await parseMarkdown(prepareMarkdownSource(androidMarkdownReply).render(), MATH_FLAGS);
+  const math = collectMathNodes(ast).map(({ type, content }) => ({
+    type,
+    content: content.trim(),
+  }));
+  expect(math).toEqual([
+    { type: "LatexMathInline", content: "x^2" },
+    {
+      type: "LatexMathDisplay",
+      content: "x_0 + x_1 + x_2 + x_3 + x_4 + x_5 + x_6 + x_7 + x_8 + x_9 = 45",
+    },
+  ]);
 });
 
 describe("math fast path invariants", () => {

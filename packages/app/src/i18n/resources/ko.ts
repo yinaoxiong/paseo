@@ -346,6 +346,7 @@ export const ko: TranslationResources = {
     },
   },
   agentControls: {
+    featureStatus: { pending: "Pending", applying: "Applying", error: "Failed" },
     provider: {
       fallback: "프로바이더",
       select: "에이전트 프로바이더 선택",

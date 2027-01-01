@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { i18n } from "@/i18n/i18next";
 import {
   getFeatureHighlightColor,
+  getControlValueLabel,
   getAgentControlHintKey,
   normalizeModelId,
   resolveAgentModelSelection,
@@ -301,4 +303,41 @@ describe("shortModelLabel", () => {
       "DeepSeek V4.1 Flash (56/56)",
     );
   });
+});
+
+it("displays a requested context and its pending or failed state without claiming application", () => {
+  const control = {
+    type: "select" as const,
+    key: "context_window",
+    label: "Context",
+    choices: [{ value: "500000", label: "500K" }],
+    status: {
+      phase: "pending" as const,
+      appliedValue: "300000",
+      message: "Waiting for the current turn",
+    },
+  };
+  const options = { context_window: "500000" };
+  const t = i18n.getFixedT("en");
+  expect(getControlValueLabel(control, options, t)).toBe("500K · Pending");
+  expect(getControlValueLabel(control, options, i18n.getFixedT("zh-CN"))).toBe(
+    `500K · ${i18n.getFixedT("zh-CN")("agentControls.featureStatus.pending")}`,
+  );
+  expect(
+    getControlValueLabel(
+      { ...control, status: { ...control.status, phase: "applying" } },
+      options,
+      t,
+    ),
+  ).toBe("500K · Applying");
+  expect(
+    getControlValueLabel({ ...control, status: { ...control.status, phase: "error" } }, options, t),
+  ).toBe("500K · Failed");
+  expect(
+    getControlValueLabel(
+      { ...control, status: { ...control.status, phase: "applied" } },
+      options,
+      t,
+    ),
+  ).toBe("500K");
 });

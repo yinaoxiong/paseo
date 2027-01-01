@@ -347,6 +347,7 @@ export const ptBR: TranslationResources = {
     },
   },
   agentControls: {
+    featureStatus: { pending: "Pending", applying: "Applying", error: "Failed" },
     provider: {
       fallback: "Provedor",
       select: "Selecionar provedor do agente",

@@ -42,6 +42,9 @@ export interface SeedDaemonClient {
   ): Promise<import("@getpaseo/protocol/messages").PluginListItem>;
   removePlugin(pluginId: string): Promise<void>;
   invokePluginRpc(pluginId: string, method: string, input: unknown): Promise<unknown>;
+  getDaemonPairingOffer(): Promise<
+    import("@getpaseo/protocol/messages").DaemonGetPairingOfferResponse["payload"]
+  >;
   connect(): Promise<void>;
   close(): Promise<void>;
   addProject(cwd: string): Promise<{
@@ -92,7 +95,7 @@ export interface SeedDaemonClient {
   listArchivedWorkspaces(options: {
     limit: number;
     includeBackground?: boolean;
-  }): Promise<{ workspaces: { projectId: string }[] }>;
+  }): Promise<{ workspaces: { workspaceId: string; projectId: string; archivedAt: string }[] }>;
   /**
    * Force the daemon to recompute its git snapshot and diff for a checkout,
    * mirroring the UI's manual refresh. Tests use this to make an out-of-band
@@ -206,6 +209,7 @@ export interface SeedDaemonClient {
     timeout?: number,
   ): Promise<{ status: string; final?: { lastError?: string | null } | null }>;
   archiveAgent(agentId: string): Promise<{ archivedAt: string }>;
+  unarchiveAgent(agentId: string): Promise<void>;
   refreshAgent(agentId: string): Promise<unknown>;
   fetchAgent(options: { agentId: string }): Promise<{
     agent: {

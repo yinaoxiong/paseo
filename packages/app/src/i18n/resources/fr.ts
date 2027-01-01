@@ -350,6 +350,7 @@ export const fr: TranslationResources = {
     },
   },
   agentControls: {
+    featureStatus: { pending: "Pending", applying: "Applying", error: "Failed" },
     provider: {
       fallback: "Fournisseur",
       select: "Choisir le fournisseur d’agent",

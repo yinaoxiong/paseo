@@ -348,6 +348,7 @@ export const ja: TranslationResources = {
     },
   },
   agentControls: {
+    featureStatus: { pending: "Pending", applying: "Applying", error: "Failed" },
     provider: {
       fallback: "プロバイダー",
       select: "エージェントプロバイダーを選択",

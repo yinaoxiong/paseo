@@ -1,3 +1,5 @@
+import { queryClient } from "@/data/query-client";
+const latestArchivedAgentsKey = (serverId: string) => ["latestArchivedAgents", serverId] as const;
 import { describe, expect, it } from "vitest";
 import type { DaemonClient, FetchAgentsEntry } from "@getpaseo/client/internal/daemon-client";
 import type { AgentSnapshotPayload } from "@getpaseo/protocol/messages";
@@ -673,5 +675,102 @@ describe("AgentDirectoryReplica", () => {
     expect(replica.snapshot().get("agent")?.archivedAt).toBeNull();
     expect(store.getSession(serverId)?.agents.get("agent")?.archivedAt).toBeNull();
     store.clearSession(serverId);
+  });
+});
+
+describe("external archive lifecycle history cache", () => {
+  it.each(["archive", "restore", "restore-retained"] as const)(
+    "invalidates history cache after %s without changing another host's cache",
+    (transition) => {
+      const serverId = `history-cache-${transition}`;
+      const store = useSessionStore.getState();
+      store.initializeSession(serverId, null);
+      const replica = new AgentDirectoryReplica(serverId, () => undefined);
+      const archivedAt = "2026-10-31T00:00:00.000Z";
+      const initial = {
+        ...payload("same agent"),
+        archivedAt: transition === "restore-retained" ? archivedAt : null,
+      };
+      replica.commitSnapshot(transition === "restore" ? [] : [entry(initial)], []);
+      const keys = [latestArchivedAgentsKey(serverId), latestArchivedAgentsKey("unrelated-host")];
+      try {
+        for (const key of keys) queryClient.setQueryData(key, { pages: [] });
+        replica.applyDelta(
+          transition === "archive"
+            ? { kind: "remove", agentId: "agent" }
+            : { kind: "upsert", agent: { ...payload("same agent"), archivedAt: null } },
+        );
+        expect(queryClient.getQueryState(keys[0])?.isInvalidated).toBe(true);
+        expect(queryClient.getQueryState(keys[1])?.isInvalidated).toBe(false);
+      } finally {
+        for (const key of keys) queryClient.removeQueries({ queryKey: key, exact: true });
+        store.clearSession(serverId);
+      }
+    },
+  );
+
+  it.each(["initial snapshot", "directory catch-up"] as const)(
+    "invalidates cached History when a restored agent arrives through %s",
+    (arrival) => {
+      const serverId = "history-cache-batched-restore";
+      const unrelatedHost = "history-cache-unrelated-host";
+      const store = useSessionStore.getState();
+      store.initializeSession(serverId, null);
+      const replica = new AgentDirectoryReplica(serverId, () => undefined);
+      const keys = [latestArchivedAgentsKey(serverId), latestArchivedAgentsKey(unrelatedHost)];
+      try {
+        for (const key of keys) queryClient.setQueryData(key, { pages: [] });
+        const restored = entry({ ...payload("restored"), archivedAt: null });
+        if (arrival === "initial snapshot") replica.commitSnapshot([restored], []);
+        else replica.commitChanges([restored], [], []);
+        expect(queryClient.getQueryState(keys[0])?.isInvalidated).toBe(true);
+        expect(queryClient.getQueryState(keys[1])?.isInvalidated).toBe(false);
+      } finally {
+        for (const key of keys) queryClient.removeQueries({ queryKey: key, exact: true });
+        store.clearSession(serverId);
+      }
+    },
+  );
+
+  it("invalidates history on RPC archive and restore before the live delta, once per transition", () => {
+    const serverId = "history-rpc";
+    const store = useSessionStore.getState();
+    store.initializeSession(serverId, null);
+    const replica = new AgentDirectoryReplica(serverId, () => undefined);
+    replica.commitSnapshot([entry(payload("agent"))], []);
+    const key = latestArchivedAgentsKey(serverId);
+    try {
+      for (const confirm of [
+        () => replica.commitObservedArchived("agent", "2026-10-01T00:00:00Z"),
+        () => replica.commitObservedActive("agent"),
+      ]) {
+        for (const changed of [true, false]) {
+          queryClient.setQueryData(key, { pages: [] });
+          confirm();
+          expect(queryClient.getQueryState(key)?.isInvalidated).toBe(changed);
+        }
+      }
+    } finally {
+      queryClient.removeQueries({ queryKey: key, exact: true });
+      store.clearSession(serverId);
+    }
+  });
+
+  it("keeps history cache valid for ordinary updates with unchanged membership and archive state", () => {
+    const serverId = "history-cache-normal-update";
+    const store = useSessionStore.getState();
+    store.initializeSession(serverId, null);
+    const replica = new AgentDirectoryReplica(serverId, () => undefined);
+    replica.commitSnapshot([entry(payload("before"))], []);
+    const keys = [latestArchivedAgentsKey(serverId)];
+    try {
+      for (const key of keys) queryClient.setQueryData(key, { pages: [] });
+      replica.applyDelta({ kind: "upsert", agent: { ...payload("after"), archivedAt: null } });
+      replica.commitSnapshot([entry({ ...payload("snapshot update"), archivedAt: null })], []);
+      expect(queryClient.getQueryState(keys[0])?.isInvalidated).toBe(false);
+    } finally {
+      for (const key of keys) queryClient.removeQueries({ queryKey: key, exact: true });
+      store.clearSession(serverId);
+    }
   });
 });

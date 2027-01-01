@@ -131,3 +131,68 @@ test("static web server serves assets, falls back SPA routes to index.html, and 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Metro warmup rejects invalid time budgets before contacting a server", async () => {
+  endpoint = await MetroPort.listen();
+  endpoint.serveWarmableDocument();
+  for (const value of ["0", "-1", "1.5", "Infinity", "not-a-number", "1800001", ""]) {
+    await expect(
+      warmMetro(endpoint.port, { environment: { E2E_METRO_WARMUP_TIMEOUT_MS: value } }),
+    ).rejects.toThrow("E2E_METRO_WARMUP_TIMEOUT_MS");
+  }
+  expect(endpoint.requests).toEqual([]);
+});
+
+test("Metro warmup shares the configured deadline across bundles and their entire bodies", async () => {
+  const deadline = new AbortController();
+  const timeouts: number[] = [];
+  const requests: string[] = [];
+  let bundleRequested!: () => void;
+  const bundleStarted = new Promise<void>((resolve) => {
+    bundleRequested = resolve;
+  });
+  const server = createServer((request, response) => {
+    requests.push(request.url ?? "/");
+    if (request.url === "/") {
+      response.end('<script src="/first.bundle"></script><script src="/index.bundle"></script>');
+      return;
+    }
+    if (request.url === "/first.bundle") {
+      response.end("// first bundle");
+      return;
+    }
+    response.writeHead(200, { "content-type": "text/javascript" });
+    response.write("// partial bundle");
+    bundleRequested();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("No test listener");
+    const warming = warmMetro(address.port, {
+      environment: { E2E_METRO_WARMUP_TIMEOUT_MS: "450000" },
+      timeoutSignal(milliseconds: number) {
+        timeouts.push(milliseconds);
+        return deadline.signal;
+      },
+    });
+    const rejected = expect(warming).rejects.toThrow("Metro warmup exceeded 450000ms");
+    await bundleStarted;
+    deadline.abort(new DOMException("Test deadline", "TimeoutError"));
+    await rejected;
+    expect(timeouts).toEqual([450000]);
+    expect(requests).toEqual(["/", "/first.bundle", "/index.bundle"]);
+  } finally {
+    deadline.abort();
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => {
+        if (error) {
+          reject(error);
+          return;
+        }
+        resolve();
+      }),
+    );
+  }
+});

@@ -8,6 +8,8 @@ import {
 } from "@/utils/agent-snapshots";
 import { buildAgentDirectoryState, type AgentDirectoryDelta } from "@/utils/agent-directory-sync";
 import { acceptAgentDirectoryUpdate } from "@/utils/agent-directory-update-policy";
+
+import { queryClient } from "@/data/query-client";
 import { reconcileAgentDirectory } from "@/utils/agent-directory-reconciliation";
 import { resolveProjectPlacement } from "@/utils/project-placement";
 import { applyLegacyDaemonWorkspaceOwnership } from "@/workspace/legacy-daemon-workspaces";
@@ -30,6 +32,18 @@ function projectAgentDirectoryEntry(agent: Agent): FetchAgentsEntry {
     agent: projectAgentSnapshot(agent),
     project: resolveProjectPlacement({ projectPlacement: agent.projectPlacement, cwd: agent.cwd }),
   };
+}
+
+function hasHistoryChanges(
+  previous: ReadonlyMap<string, Agent>,
+  next: ReadonlyMap<string, Agent>,
+): boolean {
+  if (previous.size !== next.size) return true;
+  for (const [id, agent] of next) {
+    const prior = previous.get(id);
+    if (!prior || prior.archivedAt?.getTime() !== agent.archivedAt?.getTime()) return true;
+  }
+  return false;
 }
 
 export interface AgentLifecycleToken {
@@ -184,6 +198,7 @@ export class AgentDirectoryReplica {
   applyDelta(delta: AgentDirectoryDelta): void {
     const targetId = delta.kind === "remove" ? delta.agentId : delta.agent.id;
     const before = this.members.has(targetId);
+    const previousArchiveState = this.getObservedArchiveState(targetId);
 
     if (delta.kind === "remove") {
       this.observedAgents.delete(targetId);
@@ -198,23 +213,16 @@ export class AgentDirectoryReplica {
         this.onObservedChange?.([targetId]);
       });
       this.syncProjectedSingle(targetId, { cleanDirectorySideEffects: true });
+      this.invalidateHistoryIfArchiveChanged(previousArchiveState, targetId);
       return;
     }
 
     const normalized = normalizeAgentSnapshot(delta.agent, this.serverId);
-    const session = useSessionStore.getState().sessions[this.serverId];
     const previous = this.getObservedAgent(normalized.id);
-    let workspaceId = normalized.workspaceId ?? previous?.workspaceId;
-    if (workspaceId == null && session?.serverInfo?.features?.workspaceMultiplicity !== true) {
-      for (const workspace of session?.workspaces.values() ?? []) {
-        if (workspace.workspaceDirectory !== normalized.cwd) continue;
-        workspaceId = workspace.id;
-        break;
-      }
-    }
+    const workspaceId = this.resolveDeltaWorkspaceId(normalized, previous);
     const accepted = this.acceptObserved({
       ...normalized,
-      workspaceId: workspaceId ?? undefined,
+      workspaceId,
       // An update without a project keeps the one already known; null means no project.
       projectPlacement: resolveProjectPlacement({
         projectPlacement: delta.project === undefined ? previous?.projectPlacement : delta.project,
@@ -228,6 +236,32 @@ export class AgentDirectoryReplica {
       this.onObservedChange?.([accepted.id]);
     });
     this.syncProjectedSingle(accepted.id);
+    this.invalidateHistoryIfArchiveChanged(previousArchiveState, accepted.id);
+  }
+
+  private resolveDeltaWorkspaceId(
+    normalized: Agent,
+    previous: Agent | undefined,
+  ): string | undefined {
+    let workspaceId = normalized.workspaceId ?? previous?.workspaceId;
+    const session = useSessionStore.getState().sessions[this.serverId];
+    if (workspaceId == null && session?.serverInfo?.features?.workspaceMultiplicity !== true) {
+      for (const workspace of session?.workspaces.values() ?? []) {
+        if (workspace.workspaceDirectory !== normalized.cwd) continue;
+        workspaceId = workspace.id;
+        break;
+      }
+    }
+    return workspaceId ?? undefined;
+  }
+
+  private invalidateHistoryIfArchiveChanged(
+    previousArchiveState: "active" | "archived" | undefined,
+    agentId: string,
+  ): void {
+    if (previousArchiveState && previousArchiveState !== this.getObservedArchiveState(agentId)) {
+      this.invalidateHistory();
+    }
   }
 
   accept(agent: Agent): Agent {
@@ -241,6 +275,7 @@ export class AgentDirectoryReplica {
     return accepted;
   }
 
+  // oxlint-disable-next-line complexity -- reconciles snapshot, delta, projection, and persistence state
   commitSnapshot(
     entries: FetchAgentsEntry[],
     deltas: readonly AgentDirectoryDelta[],
@@ -289,6 +324,9 @@ export class AgentDirectoryReplica {
       }
     }
 
+    const agents = new Map(nextObserved);
+    // A restore can reach the first directory snapshot before a live delta can be observed.
+    if (hasHistoryChanges(previous, agents)) this.invalidateHistory();
     if (persist) {
       this.persist([
         ...removedIds.map(
@@ -355,6 +393,7 @@ export class AgentDirectoryReplica {
   /** Commits an RPC-confirmed archive timestamp to authoritative observed state. */
   commitObservedArchived(agentId: string, archivedAt: string): void {
     this.advance(agentId);
+    const previousState = this.getObservedArchiveState(agentId);
     const parsedDate = new Date(archivedAt);
     if (Number.isNaN(parsedDate.getTime())) return;
     const obsActive = this.observedAgents.get(agentId);
@@ -376,6 +415,7 @@ export class AgentDirectoryReplica {
         });
       }
     }
+    if (previousState !== this.getObservedArchiveState(agentId)) this.invalidateHistory();
     if (!this.suppressProjectionSync) {
       this.syncProjectedSingle(agentId);
     }
@@ -397,6 +437,7 @@ export class AgentDirectoryReplica {
     this.observedDetails.delete(agentId);
     this.members.add(agentId);
     this.persist([this.agentUpsert(active)]);
+    this.invalidateHistory();
     if (!this.suppressProjectionSync) {
       this.syncProjectedSingle(agentId);
     }
@@ -523,6 +564,11 @@ export class AgentDirectoryReplica {
     } finally {
       this.suppressProjectionSync = previous;
     }
+  }
+
+  private invalidateHistory(): void {
+    // Archived-agent fallback pages use separate React Query entries from the active directory.
+    void queryClient.invalidateQueries({ queryKey: ["latestArchivedAgents", this.serverId] });
   }
 
   private agentUpsert(agent: Agent): DirectoryReplicaMutation {

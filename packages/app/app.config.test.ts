@@ -1,3 +1,4 @@
+import { execFileSync as execExpoConfig } from "node:child_process";
 import { createRequire } from "node:module";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -107,6 +108,47 @@ describe("Android app config", () => {
     30_000,
   );
 });
+
+it("resolves the personal native package, URI scheme and icons independently", () => {
+  const revision = 1;
+  const { version } = require("./package.json");
+  const { getPersonalNativeReleaseVersion } = require("./native-release-version");
+  const upstreamVersion = version.replace(/-personal\.[1-9]\d{0,2}$/, "");
+  const expected = getPersonalNativeReleaseVersion(upstreamVersion, revision);
+  // Expo evaluates app.config.js once per process. Run the real config CLI with the variant set.
+  const result = execExpoConfig(
+    process.execPath,
+    [requireFromExpo.resolve("./bin/cli"), "config", "--json"],
+    {
+      cwd: __dirname,
+      encoding: "utf8",
+      timeout: 20_000,
+      env: {
+        ...process.env,
+        APP_VARIANT: "personal",
+        PASEO_PERSONAL_REVISION: String(revision),
+        EXPO_NO_DOTENV: "1",
+        EXPO_NO_TELEMETRY: "1",
+        GOOGLE_SERVICES_FILE_PERSONAL: "",
+      },
+    },
+  );
+  const exp = JSON.parse(result);
+  expect(exp).toMatchObject({
+    name: "Paseo Personal",
+    scheme: "paseo-personal",
+    version: expected.appVersion,
+    icon: "./assets/images/personal-icon.png",
+    android: {
+      package: "sh.paseo.personal",
+      versionCode: expected.androidVersionCode,
+      adaptiveIcon: { foregroundImage: "./assets/images/personal-adaptive-icon.png" },
+    },
+    ios: { bundleIdentifier: "sh.paseo.personal" },
+  });
+  expect(exp.owner).toBeUndefined();
+  expect(exp.extra?.eas).toBeUndefined();
+}, 30_000);
 
 it("follows system rotation on Android", async () => {
   const manifest = (await resolveAndroidMods()).manifest.manifest;

@@ -7,8 +7,9 @@ export interface ProviderPreferences {
   model?: string;
   mode?: string;
   thinkingByModel?: Record<string, string>;
-  /** Last-used values of the provider's option controls, by option key. */
+  /** Provider defaults from older preferences or a selection without a specific model. */
   options?: Record<string, unknown>;
+  optionsByModel?: Record<string, Record<string, unknown>>;
 }
 
 export type LaunchTarget = { kind: "chat" } | { kind: "terminal"; profileId: string };
@@ -36,6 +37,7 @@ const providerPreferencesSchema: z.ZodType<ProviderPreferences> = z.preprocess(
     mode: z.string().optional(),
     thinkingByModel: z.record(z.string(), z.string()).optional(),
     options: optionsSchema.optional(),
+    optionsByModel: z.record(z.string(), optionsSchema).optional(),
   }),
 );
 
@@ -150,6 +152,7 @@ function applyProviderPreferenceUpdates(
   const next: ProviderPreferences = { ...existing };
   const nextThinkingByModel = mergeDefinedRecord(existing.thinkingByModel, updates.thinkingByModel);
   const nextOptions = mergeDefinedRecord(existing.options, updates.options);
+  const nextOptionsByModel = mergeDefinedRecord(existing.optionsByModel, updates.optionsByModel);
 
   if (updates.model !== undefined) {
     next.model = updates.model;
@@ -166,6 +169,9 @@ function applyProviderPreferenceUpdates(
     next.options = Object.fromEntries(
       Object.entries(nextOptions).filter(([, value]) => value !== null),
     );
+  }
+  if (nextOptionsByModel !== undefined) {
+    next.optionsByModel = nextOptionsByModel;
   }
 
   return next;
@@ -190,6 +196,47 @@ export function mergeProviderPreferences(args: {
   };
 }
 
+export function readRememberedProviderOptions(
+  preferences: FormPreferences,
+  provider: AgentProvider | null,
+  modelId: string | null | undefined,
+): Record<string, unknown> | undefined {
+  if (!provider) return undefined;
+  const stored = preferences.providerPreferences?.[provider];
+  const key = modelId?.trim();
+  if (key && stored?.optionsByModel && Object.hasOwn(stored.optionsByModel, key)) {
+    return stored.optionsByModel[key];
+  }
+  return stored?.options;
+}
+
+export function commitProviderOptions({
+  preferences,
+  provider,
+  modelId,
+  options,
+}: {
+  preferences: FormPreferences;
+  provider: AgentProvider;
+  modelId: string | null | undefined;
+  options: Record<string, unknown>;
+}): FormPreferences {
+  const key = modelId?.trim();
+  if (!key) return mergeProviderPreferences({ preferences, provider, updates: { options } });
+  const stored = preferences.providerPreferences?.[provider];
+  const previous = readRememberedProviderOptions(preferences, provider, key);
+  return mergeProviderPreferences({
+    preferences,
+    provider,
+    updates: {
+      optionsByModel: {
+        ...stored?.optionsByModel,
+        [key]: { ...previous, ...options },
+      },
+    },
+  });
+}
+
 export function mergeCreateAgentSelectionPreferences(args: {
   preferences: FormPreferences;
   provider: AgentProvider | null;
@@ -207,15 +254,21 @@ export function mergeCreateAgentSelectionPreferences(args: {
   const thinkingOptionId = args.thinkingOptionId?.trim() ?? "";
   const options = optionsSchema.safeParse(args.options);
 
-  return mergeProviderPreferences({
+  const next = mergeProviderPreferences({
     preferences: args.preferences,
     provider: args.provider,
     updates: {
       model: modelId || undefined,
       mode: args.modeId === undefined ? undefined : modeId || null,
       ...(modelId && thinkingOptionId ? { thinkingByModel: { [modelId]: thinkingOptionId } } : {}),
-      ...(options.success ? { options: options.data } : {}),
     },
+  });
+  if (!options.success) return next;
+  return commitProviderOptions({
+    preferences: next,
+    provider: args.provider,
+    modelId,
+    options: options.data,
   });
 }
 
@@ -241,16 +294,5 @@ export function applyAgentProfilePreferences(args: {
     }
   }
 
-  return mergeProviderPreferences({
-    preferences: next,
-    provider: args.provider,
-    updates: {
-      model: args.modelId || undefined,
-      mode: args.modeId || null,
-      ...(args.modelId && args.thinkingOptionId
-        ? { thinkingByModel: { [args.modelId]: args.thinkingOptionId } }
-        : {}),
-      options: args.options,
-    },
-  });
+  return mergeCreateAgentSelectionPreferences({ ...args, preferences: next });
 }

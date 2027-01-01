@@ -190,6 +190,44 @@ describe("test-daemon-connection connectToDaemon", () => {
     await result.client.close();
   });
 
+  it("closes a pending Relay probe immediately when the download is cancelled", async () => {
+    const { connectToDaemon } = await import("./test-daemon-connection");
+    const handshake = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    const controller = new AbortController();
+    const pending = connectToDaemon(
+      {
+        id: "relay:cancel",
+        type: "relay",
+        relayEndpoint: "127.0.0.1:9",
+        daemonPublicKeyB64: "test",
+      },
+      { serverId: "srv_probe_test", signal: controller.signal },
+      {
+        ...probe.deps,
+        createClient(config) {
+          const client = probe.deps.createClient(config);
+          vi.spyOn(client, "connect").mockImplementation(() => {
+            started.resolve();
+            return handshake.promise;
+          });
+          return client;
+        },
+      },
+    );
+    await started.promise;
+    const rejected = expect(pending).rejects.toMatchObject({
+      name: "DaemonConnectionTestError",
+      reason: "Connection attempt ended",
+    });
+    controller.abort();
+    await rejected;
+    expect(probe.closedClients).toEqual(probe.createdClients);
+    handshake.reject(new Error("late handshake failure"));
+    await Promise.resolve();
+    expect(probe.closedClients).toHaveLength(1);
+  });
+
   it("reuses the app clientId for direct connections", async () => {
     const { connectToDaemon } = await import("./test-daemon-connection");
     const first = await connectToDaemon(

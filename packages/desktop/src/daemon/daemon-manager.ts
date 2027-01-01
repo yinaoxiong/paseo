@@ -13,7 +13,6 @@ import {
   type DesktopAttachmentManager,
 } from "../features/attachments.js";
 import type { stopDaemonInstance } from "@getpaseo/server/daemon-control";
-import type { AppUpdateCheckIntent, AppReleaseChannel } from "../features/app-update-types.js";
 
 function loadDaemonControl() {
   return import("@getpaseo/server/daemon-control");
@@ -22,6 +21,9 @@ function loadDaemonControl() {
 function loadAutoUpdater() {
   return import("../features/auto-updater.js");
 }
+
+import type { AppUpdateCheckIntent, AppReleaseChannel } from "../features/app-update-types.js";
+import { isPersonalBuild } from "../features/personal-build.js";
 import {
   getBundledCliShimPath,
   getCliInstallStatus,
@@ -505,10 +507,14 @@ export function createDaemonCommandHandlers(options: {
   return {
     ...createDesktopSettingsCommandHandlers({ settingsStore: getDesktopSettingsStore() }),
     ...createOutputMuteCommandHandlers({ controller: options.outputMute }),
-    desktop_get_runtime_info: () => ({
-      appVersion: resolveDesktopAppVersion(),
-      runningUnderARM64Translation: isRunningUnderARM64Translation(),
-    }),
+    desktop_get_runtime_info: () => {
+      const appVersion = resolveDesktopAppVersion();
+      return {
+        appVersion,
+        updatesSupported: !isPersonalBuild(appVersion),
+        runningUnderARM64Translation: isRunningUnderARM64Translation(),
+      };
+    },
     desktop_daemon_status: () => resolveDesktopDaemonStatus(),
     start_desktop_daemon: () => startDaemon(),
     stop_desktop_daemon: (args) =>
@@ -561,8 +567,8 @@ export function createDaemonCommandHandlers(options: {
       const currentVersion = resolveDesktopAppVersion();
       const releaseChannel = await resolveRequestedReleaseChannel(args);
       const intent = parseAppUpdateCheckIntent(args);
-      const { checkForAppUpdate } = await loadAutoUpdater();
-      return checkForAppUpdate({
+      const { checkForAppUpdate: runCheckForAppUpdate } = await loadAutoUpdater();
+      return runCheckForAppUpdate({
         currentVersion,
         releaseChannel,
         intent,
@@ -570,8 +576,8 @@ export function createDaemonCommandHandlers(options: {
     },
     install_app_update: async (args) => {
       const currentVersion = resolveDesktopAppVersion();
-      const { downloadAndInstallUpdate } = await loadAutoUpdater();
-      return downloadAndInstallUpdate(
+      const { downloadAndInstallUpdate: runDownloadAndInstallUpdate } = await loadAutoUpdater();
+      return runDownloadAndInstallUpdate(
         { currentVersion, releaseChannel: await resolveRequestedReleaseChannel(args) },
         async () => {
           await options.outputMute.restoreAll();

@@ -282,6 +282,15 @@ export default defineConfig({
     },
     // Bundle the CJS dependencies of the excluded gesture-handler package for the browser.
     include: [
+      // Composer and its panels load these after the Browser Mode page starts.
+      "react",
+      "react-dom/client",
+      "turndown",
+      "turndown-plugin-gfm",
+      "markdown-it",
+      "@floating-ui/react-native",
+      "zustand",
+      "zustand/vanilla",
       "react/jsx-runtime",
       "react/compiler-runtime",
       "expo-router/react-navigation",

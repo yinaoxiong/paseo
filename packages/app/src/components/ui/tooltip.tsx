@@ -590,6 +590,11 @@ export function TooltipTrigger({
   triggerRefProp?: string;
 }): ReactElement {
   const ctx = useTooltipContext("TooltipTrigger");
+  const triggerDisabled =
+    disabled ||
+    (asChild &&
+      isValidElement(children) &&
+      Boolean(Reflect.get(children.props as object, "disabled")));
   const setTriggerRef = useCallback(
     (node: TooltipTriggerElement | null) => {
       ctx.triggerRef.current = node;
@@ -606,7 +611,7 @@ export function TooltipTrigger({
   }, []);
 
   const scheduleOpen = useCallback(() => {
-    if (!ctx.enabled || disabled) return;
+    if (!ctx.enabled || triggerDisabled) return;
     clearOpenTimer();
     if (ctx.delayDuration <= 0) {
       ctx.setOpen(true);
@@ -616,7 +621,7 @@ export function TooltipTrigger({
       ctx.setOpen(true);
       openTimerRef.current = null;
     }, ctx.delayDuration);
-  }, [clearOpenTimer, ctx, disabled]);
+  }, [clearOpenTimer, ctx, triggerDisabled]);
 
   const close = useCallback(() => {
     clearOpenTimer();
@@ -630,8 +635,8 @@ export function TooltipTrigger({
   }, [clearOpenTimer]);
 
   useEffect(() => {
-    if (!ctx.enabled) clearOpenTimer();
-  }, [ctx.enabled, clearOpenTimer]);
+    if (!ctx.enabled || triggerDisabled) close();
+  }, [ctx.enabled, triggerDisabled, close]);
 
   const handleHoverIn = useCallback(
     (e?: unknown) => {
@@ -658,12 +663,12 @@ export function TooltipTrigger({
   const handleFocus = useCallback(
     (e: unknown) => {
       if (isCallable(onFocus)) onFocus(e);
-      if (!ctx.enabled || disabled) return;
+      if (!ctx.enabled || triggerDisabled) return;
       if (!shouldOpenOnFocus(ctx.openOnPress)) return;
       clearOpenTimer();
       ctx.setOpen(true);
     },
-    [clearOpenTimer, ctx, disabled, onFocus],
+    [clearOpenTimer, ctx, triggerDisabled, onFocus],
   );
 
   const handleBlur = useCallback(
@@ -677,7 +682,7 @@ export function TooltipTrigger({
   const handlePress = useCallback(
     (e: unknown) => {
       if (isCallable(onPress)) onPress(e);
-      if (!ctx.enabled || disabled) {
+      if (!ctx.enabled || triggerDisabled) {
         return;
       }
       if (ctx.openOnPress) {
@@ -687,7 +692,7 @@ export function TooltipTrigger({
       }
       close();
     },
-    [clearOpenTimer, close, ctx, disabled, onPress],
+    [clearOpenTimer, close, ctx, triggerDisabled, onPress],
   );
 
   return renderTooltipTriggerElement({

@@ -10,6 +10,7 @@ import {
   type PointerCapabilitiesSource,
 } from "@/hooks/pointer-capabilities";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./tooltip";
+import { RetainedPanelActivity } from "@/components/retained-panel";
 
 vi.mock("@/constants/platform", () => ({
   isWeb: true,
@@ -359,5 +360,79 @@ describe("Tooltip touch short-circuit", () => {
       trigger?.dispatchEvent(new window.MouseEvent("mouseover", { bubbles: true }));
     });
     expect(content.getMounts()).toBe(1);
+  });
+});
+
+describe("retained tooltip ownership", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function render(active: boolean, delayDuration = 0, defaultOpen = false, disabled = false) {
+    await act(async () => {
+      root?.render(
+        <PointerCapabilitiesProvider value={FINE_POINTER_SOURCE}>
+          <RetainedPanelActivity active={active}>
+            <Tooltip defaultOpen={defaultOpen} delayDuration={delayDuration}>
+              <TooltipTrigger testID="retained-trigger" disabled={disabled}>
+                <Text>Voice</Text>
+              </TooltipTrigger>
+              <TooltipContent>
+                <Text>Voice mode</Text>
+              </TooltipContent>
+            </Tooltip>
+          </RetainedPanelActivity>
+        </PointerCapabilitiesProvider>,
+      );
+    });
+  }
+  async function hover() {
+    await act(async () => {
+      container
+        ?.querySelector('[data-testid="retained-trigger"]')
+        ?.dispatchEvent(new window.MouseEvent("mouseover", { bubbles: true }));
+    });
+  }
+  const visibleTooltip = () => document.querySelector('[role="tooltip"]');
+
+  it("removes an open portal when its pane hides and does not revive stale hover on return", async () => {
+    await render(true, 0, true);
+    expect(visibleTooltip()?.textContent).toBe("Voice mode");
+    await render(false);
+    expect(visibleTooltip()).toBeNull();
+    await render(true);
+    expect(visibleTooltip()).toBeNull();
+    await hover();
+    expect(visibleTooltip()?.textContent).toBe("Voice mode");
+  });
+
+  it("closes an open tooltip when its trigger becomes disabled", async () => {
+    await render(true, 0, true);
+    expect(visibleTooltip()?.textContent).toBe("Voice mode");
+    await render(true, 0, false, true);
+    expect(visibleTooltip()).toBeNull();
+    await render(true);
+    expect(visibleTooltip()).toBeNull();
+    await hover();
+    expect(visibleTooltip()?.textContent).toBe("Voice mode");
+  });
+
+  it("cancels a pending hover timer when its retained pane hides", async () => {
+    vi.useFakeTimers();
+    await render(true, 100);
+    await hover();
+    expect(visibleTooltip()).toBeNull();
+    await render(false, 100);
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(visibleTooltip()).toBeNull();
+    await render(true, 100);
+    expect(visibleTooltip()).toBeNull();
+    await hover();
+    await act(async () => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(visibleTooltip()?.textContent).toBe("Voice mode");
   });
 });

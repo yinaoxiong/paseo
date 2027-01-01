@@ -531,7 +531,7 @@ function MarkdownPartBody({
                   linkRecognition={linkRecognition}
                   enableTaskListItemToggle={false}
                   enableLinkPreview={false}
-                  enableBlockContextMenu={false}
+                  enableBlockContextMenu
                   // JS reveal owns pacing; native fade animation is a separate experiment.
                   streamingAnimation={false}
                   onLinkPress={pressLink}

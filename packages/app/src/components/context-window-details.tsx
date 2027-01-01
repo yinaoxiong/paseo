@@ -2,13 +2,12 @@ import { Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
 import type { AgentMetric } from "@getpaseo/protocol/agent-types";
-import { AgentUsage } from "@/usage";
+import type { ReactNode } from "react";
 import { formatTokenCount } from "./context-window-meter.utils";
 import { MetricsList } from "./metrics-list";
 
 interface ContextWindowDetailsProps {
-  serverId: string;
-  agentId: string;
+  accountUsage?: ReactNode;
   context: {
     percentage: number;
     usedTokens: number;
@@ -17,10 +16,10 @@ interface ContextWindowDetailsProps {
   sessionCost: string | null;
   /** What the provider reports about the session. A reported cost replaces `sessionCost`. */
   sessionMetrics: AgentMetric[];
+  maxTokens?: number | null;
+  usedTokens?: number | null;
   /** The hover card and tooltip title themselves; the sheet's header carries the title instead. */
   showTitle: boolean;
-  /** Whether the usage cards have a Refresh button; without one they show their freshness. */
-  refreshable: boolean;
 }
 
 /**
@@ -28,13 +27,13 @@ interface ContextWindowDetailsProps {
  * session, then the usage of the agent's account. The desktop hover card, the native wide tooltip, and the compact sheet all render it.
  */
 export function ContextWindowDetails({
-  serverId,
-  agentId,
+  accountUsage,
   context,
   sessionCost,
   sessionMetrics,
+  maxTokens,
+  usedTokens,
   showTitle,
-  refreshable,
 }: ContextWindowDetailsProps) {
   const { t } = useTranslation();
   const providerReportsCost = sessionMetrics.some(
@@ -57,14 +56,24 @@ export function ContextWindowDetails({
             </Text>
           </>
         ) : (
-          <Text style={styles.detail}>{t("contextWindow.noData")}</Text>
+          <>
+            <Text style={styles.detail}>{t("contextWindow.noData")}</Text>
+            {maxTokens != null || usedTokens != null ? (
+              <Text style={styles.detail}>
+                {t("contextWindow.tokens", {
+                  used: usedTokens != null ? formatTokenCount(usedTokens) : "?",
+                  max: maxTokens != null ? formatTokenCount(maxTokens) : "?",
+                })}
+              </Text>
+            ) : null}
+          </>
         )}
         {sessionCost && !providerReportsCost ? (
           <Text style={styles.detail}>{t("contextWindow.sessionCost", { cost: sessionCost })}</Text>
         ) : null}
       </View>
       {sessionMetrics.length > 0 ? <MetricsList metrics={sessionMetrics} /> : null}
-      <AgentUsage serverId={serverId} agentId={agentId} refreshable={refreshable} />
+      {accountUsage}
     </>
   );
 }

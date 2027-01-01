@@ -1814,6 +1814,7 @@ function PermissionRequestCard({
     reset: resetPermissionMutation,
     mutateAsync: respondToPermission,
     isPending: isResponding,
+    error: permissionError,
   } = permissionMutation;
 
   const [respondingActionId, setRespondingActionId] = useState<string | null>(null);
@@ -1891,6 +1892,15 @@ function PermissionRequestCard({
 
   const footer = (
     <>
+      {permissionError ? (
+        <Text
+          testID="permission-request-error"
+          accessibilityRole="alert"
+          style={permissionStyles.error}
+        >
+          {permissionError.message}
+        </Text>
+      ) : null}
       <Text testID="permission-request-question" style={permissionStyles.question}>
         {t("agentStream.permission.question")}
       </Text>
@@ -1898,7 +1908,7 @@ function PermissionRequestCard({
       <View style={optionsContainerStyle}>
         {resolvedActions.map((action) => {
           const isPrimary = action.variant === "primary";
-          const isRespondingAction = respondingActionId === action.id;
+          const isRespondingAction = isResponding && respondingActionId === action.id;
           const Icon = action.behavior === "allow" ? ThemedCheckIcon : ThemedXIcon;
           let testID: string;
           if (action.behavior === "deny") testID = "permission-request-deny";
@@ -2079,6 +2089,7 @@ const permissionStyles = StyleSheet.create((theme) => ({
     marginBottom: theme.spacing[1],
     color: theme.colors.foregroundMuted,
   },
+  error: { fontSize: theme.fontSize.sm, lineHeight: 20, color: theme.colors.statusDanger },
   optionsContainer: {
     gap: theme.spacing[2],
   },

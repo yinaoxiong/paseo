@@ -354,6 +354,7 @@ export const ar: TranslationResources = {
     },
   },
   agentControls: {
+    featureStatus: { pending: "Pending", applying: "Applying", error: "Failed" },
     provider: {
       fallback: "مزود",
       select: "حدد مزود الوكيل",

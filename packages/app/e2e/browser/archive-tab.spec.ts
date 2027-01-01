@@ -23,6 +23,12 @@ import {
   reloadWorkspace,
 } from "../support/helpers/archive-tab";
 import { installDaemonWebSocketGate } from "../support/helpers/daemon-websocket-gate";
+import {
+  closeHeaderMenu,
+  openArchivedAgentsFromCommandCenter,
+  openArchivedAgentsMenu,
+  searchArchivedAgents,
+} from "../support/helpers/archived-agents";
 import { openAgentRoute, seedMockAgentWorkspace } from "../support/helpers/mock-agent";
 import { seedWorkspace } from "../support/helpers/seed-client";
 import {
@@ -35,6 +41,13 @@ import {
 } from "../support/helpers/subagents";
 import { expectComposerText, fillComposerDraft, submitMessage } from "../support/helpers/composer";
 import { awaitAssistantMessage, expectAgentIdle } from "../support/helpers/agent-stream";
+import {
+  archiveInOrder,
+  archivedResult,
+  liveRow,
+  openArchivedTabFromSidebarFooter,
+  seedRepo,
+} from "../support/helpers/sidebar-archived";
 import { expectAgentTabActive } from "../support/helpers/launcher";
 
 test.describe("Archive tab reconciliation", () => {
@@ -90,12 +103,12 @@ test.describe("Archive tab reconciliation", () => {
   });
 
   test("non-UI archive prunes the archived tab across open pages and reload", async ({ page }) => {
-    const archived = await createIdleAgent(client, {
+    const archived = await createMockIdleAgent(client, {
       cwd: tempRepo.path,
       workspaceId,
       title: `cli-archive-${randomUUID().slice(0, 8)}`,
     });
-    const surviving = await createIdleAgent(client, {
+    const surviving = await createMockIdleAgent(client, {
       cwd: tempRepo.path,
       workspaceId,
       title: `cli-control-${randomUUID().slice(0, 8)}`,
@@ -125,12 +138,12 @@ test.describe("Archive tab reconciliation", () => {
   });
 
   test("UI archive prunes the archived tab across open pages", async ({ page }) => {
-    const archived = await createIdleAgent(client, {
+    const archived = await createMockIdleAgent(client, {
       cwd: tempRepo.path,
       workspaceId,
       title: `ui-archive-${randomUUID().slice(0, 8)}`,
     });
-    const surviving = await createIdleAgent(client, {
+    const surviving = await createMockIdleAgent(client, {
       cwd: tempRepo.path,
       workspaceId,
       title: `ui-control-${randomUUID().slice(0, 8)}`,
@@ -161,13 +174,102 @@ test.describe("Archive tab reconciliation", () => {
     }
   });
 
+  test("the Archived tab keeps an unrelated workspace archived across external Agent restore", async ({
+    page,
+  }) => {
+    const control = await seedRepo("Archive isolation");
+    try {
+      const other = await control.addWorkspace("Independent archived workspace");
+      const target = await createMockIdleAgent(client, {
+        cwd: tempRepo.path,
+        workspaceId,
+        title: "External sidebar restore",
+      });
+      await archiveAgentFromDaemon(client, target.id);
+      await archiveInOrder(control.client, [other]);
+      const archivedAt = async () =>
+        (
+          await control.client.listArchivedWorkspaces({ limit: 200, includeBackground: true })
+        ).workspaces.find((w) => w.workspaceId === other)?.archivedAt;
+      const before = await archivedAt();
+      expect(before).toBeTruthy();
+      await resetSeededPageState(page);
+      await page.goto(buildHostWorkspaceRoute(getServerId(), workspaceId));
+      const panel = await openArchivedTabFromSidebarFooter(page);
+      await expect(archivedResult(page, other)).toBeVisible({ timeout: 30_000 });
+      await expect(archivedResult(page, workspaceId)).toHaveCount(0);
+      await archivedResult(page, other).click();
+      await expect(panel).toBeHidden();
+      await expect(page.getByTestId("workspace-recovery-action")).toBeVisible({ timeout: 30_000 });
+      expect(await fetchAgentArchivedAt(client, target.id)).not.toBeNull();
+      await expect(client.unarchiveAgent(target.id)).resolves.toBeUndefined();
+      expect(await fetchAgentArchivedAt(client, target.id)).toBeNull();
+      await expect(page.getByTestId("workspace-recovery-action")).toBeVisible();
+      await expect(liveRow(page, other)).toHaveCount(0);
+      await liveRow(page, workspaceId).click();
+      await expect(page).toHaveURL(buildHostWorkspaceRoute(getServerId(), workspaceId));
+      await openArchivedTabFromSidebarFooter(page);
+      await expect(archivedResult(page, other)).toBeVisible({ timeout: 30_000 });
+      await expect(archivedResult(page, workspaceId)).toHaveCount(0);
+      expect(await archivedAt()).toEqual(before);
+    } finally {
+      await control.cleanup();
+    }
+  });
+
+  for (const restore of ["pure", "refresh"] as const) {
+    test(`external ${restore} restore updates the open Archived agents views`, async ({
+      page,
+    }, testInfo) => {
+      const target = await createMockIdleAgent(client, {
+        cwd: tempRepo.path,
+        workspaceId,
+        title: `external-restore-${randomUUID().slice(0, 8)}`,
+      });
+      await archiveAgentFromDaemon(client, target.id);
+      await resetSeededPageState(page);
+      await page.goto(buildHostWorkspaceRoute(getServerId(), workspaceId));
+      await openArchivedAgentsMenu(page);
+      const menuRow = page.getByTestId(`archived-agents-menu-agent-${target.id}`);
+      await expect(menuRow).toBeVisible();
+
+      if (restore === "pure") {
+        await expect(client.unarchiveAgent(target.id)).resolves.toBeUndefined();
+      } else {
+        await client.refreshAgent(target.id);
+      }
+      await expect(menuRow).toHaveCount(0);
+      expect(await fetchAgentArchivedAt(client, target.id)).toBeNull();
+      await closeHeaderMenu(page);
+
+      await archiveAgentFromDaemon(client, target.id);
+      const panel = await openArchivedAgentsFromCommandCenter(page);
+      await searchArchivedAgents(panel, target.title);
+      const commandRow = panel.getByTestId(`command-center-archived-agent-${target.id}`);
+      await expect(commandRow).toBeVisible();
+      if (restore === "pure") {
+        await expect(client.unarchiveAgent(target.id)).resolves.toBeUndefined();
+      } else {
+        await client.refreshAgent(target.id);
+      }
+      await expect(commandRow).toHaveCount(0);
+      expect(await fetchAgentArchivedAt(client, target.id)).toBeNull();
+      const screenshot = testInfo.outputPath(`external-${restore}-restore.png`);
+      await page.screenshot({ path: screenshot });
+      await testInfo.attach(`external-${restore}-restore`, {
+        path: screenshot,
+        contentType: "image/png",
+      });
+    });
+  }
+
   test("opening an archived agent navigates without unarchiving it", async ({ page }) => {
-    const archived = await createIdleAgent(client, {
+    const archived = await createMockIdleAgent(client, {
       cwd: tempRepo.path,
       workspaceId,
       title: `unarchive-archived-${randomUUID().slice(0, 8)}`,
     });
-    const surviving = await createIdleAgent(client, {
+    const surviving = await createMockIdleAgent(client, {
       cwd: tempRepo.path,
       workspaceId,
       title: `unarchive-control-${randomUUID().slice(0, 8)}`,
