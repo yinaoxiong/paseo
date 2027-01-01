@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { npmPackages } from "./personal/npm-distribution.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -19,6 +20,13 @@ const sharedMetadata = {
 if (typeof rootVersion !== "string" || rootVersion.length === 0) {
   throw new Error('Root package.json must contain a valid "version"');
 }
+
+const upstreamVersion = rootVersion.replace(/-personal\.[1-9]\d{0,2}$/, "");
+const personalPackages = new Set([
+  "@getpaseo/app",
+  ...npmPackages.map((name) => "@getpaseo/" + name),
+]);
+const workspaceVersion = (name) => (personalPackages.has(name) ? rootVersion : upstreamVersion);
 
 const dependencySections = [
   "dependencies",
@@ -45,8 +53,9 @@ for (const workspacePath of workspacePaths) {
   }
   let changed = false;
 
-  if (pkg.version !== rootVersion) {
-    pkg.version = rootVersion;
+  const version = workspaceVersion(pkg.name);
+  if (pkg.version !== version) {
+    pkg.version = version;
     changed = true;
   }
 
@@ -64,8 +73,6 @@ for (const workspacePath of workspacePaths) {
   // Private workspaces (app, desktop) keep "*" for internal deps so npm always
   // resolves the local sibling, never a registry artifact. Publishable workspaces
   // get the root version so their published tarballs reference real npm versions.
-  const internalDepRange = pkg.private === true ? "*" : rootVersion;
-
   for (const section of dependencySections) {
     const deps = pkg[section];
     if (!deps || typeof deps !== "object") {
@@ -76,9 +83,10 @@ for (const workspacePath of workspacePaths) {
       if (!name.startsWith("@getpaseo/")) {
         continue;
       }
-      if (name === pkg.name) {
+      if (name === pkg.name || INDEPENDENT_VERSION_WORKSPACES.has(name)) {
         continue;
       }
+      const internalDepRange = pkg.private === true ? "*" : workspaceVersion(name);
       if (deps[name] !== internalDepRange) {
         deps[name] = internalDepRange;
         changed = true;

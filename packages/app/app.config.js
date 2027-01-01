@@ -12,7 +12,10 @@ const withPasteInput = require("./plugins/with-paste-input");
 const withAndroidScroll = require("./modules/paseo-scroll/app.plugin");
 const withAndroidDisplayMetrics = require("./modules/paseo-display-metrics/app.plugin");
 const withAndroidSavedState = require("./modules/paseo-saved-state/app.plugin");
-const { getAppConfigVersion } = require("./native-release-version");
+const {
+  getAppConfigVersion,
+  getPersonalNativeReleaseVersion,
+} = require("./native-release-version");
 const { shipsAndroidReactProfiling } = require("./react-profiling");
 
 function readTrimmedEnv(key) {
@@ -83,6 +86,18 @@ function resolveBuildProfile(isFdroidBuild) {
 }
 
 function resolveVariant(appVariant, isAndroidNightly) {
+  if (appVariant === "personal") {
+    return {
+      name: "Paseo Personal",
+      packageId: "sh.paseo.personal",
+      googleServicesFile: resolveSecretFile({
+        envKey: "GOOGLE_SERVICES_FILE_PERSONAL",
+        fallbackRelativePath: "./.secrets/google-services.personal.json",
+      }),
+      googleServiceInfoPlist: undefined,
+    };
+  }
+
   if (isAndroidNightly) {
     return {
       name: "Paseo Nightly",
@@ -125,6 +140,7 @@ function resolveVariant(appVariant, isAndroidNightly) {
   return variants[appVariant] ?? variants.production;
 }
 
+// eslint-disable-next-line complexity
 module.exports = ({ config } = {}) => {
   const appVariant = process.env.APP_VARIANT ?? "production";
   const isFdroidBuild = process.env.PASEO_FDROID_BUILD === "1";
@@ -133,26 +149,38 @@ module.exports = ({ config } = {}) => {
   const isIosNightly = process.env.PASEO_IOS_NIGHTLY === "1";
   const isAndroidNightly = process.env.PASEO_ANDROID_NIGHTLY === "1";
   const isMobileNightly = isIosNightly || isAndroidNightly;
+  const isPersonalBuild = appVariant === "personal";
 
+  const configuredVersion = config?.version ?? pkg.version;
+  const upstreamConfiguredVersion = configuredVersion.replace(/-personal\.[1-9]\d{0,2}$/, "");
   const nightlyVersionInput = isMobileNightly
-    ? (readTrimmedEnv("PASEO_NIGHTLY_VERSION") ?? config?.version ?? pkg.version)
-    : (config?.version ?? pkg.version);
+    ? (readTrimmedEnv("PASEO_NIGHTLY_VERSION") ?? upstreamConfiguredVersion)
+    : upstreamConfiguredVersion;
   const nightlyCommit = readTrimmedEnv("PASEO_NIGHTLY_COMMIT");
 
   const buildProfile = resolveBuildProfile(isFdroidBuild);
   const variant = resolveVariant(appVariant, isAndroidNightly);
-  const appConfigVersion = getAppConfigVersion(nightlyVersionInput, {
-    iosNightly: isIosNightly,
-    androidNightly: isAndroidNightly,
-  });
+  const upstreamPackageVersion = pkg.version.replace(/-personal\.[1-9]\d{0,2}$/, "");
+  const personalNativeVersion = isPersonalBuild
+    ? getPersonalNativeReleaseVersion(
+        upstreamPackageVersion,
+        Number(process.env.PASEO_PERSONAL_REVISION),
+      )
+    : undefined;
+  const appConfigVersion = isPersonalBuild
+    ? { version: personalNativeVersion.appVersion, native: personalNativeVersion }
+    : getAppConfigVersion(nightlyVersionInput, {
+        iosNightly: isIosNightly,
+        androidNightly: isAndroidNightly,
+      });
 
   return {
     name: variant.name,
     slug: "voice-mobile",
     version: appConfigVersion.version,
     orientation: "default",
-    icon: "./assets/images/icon.png",
-    scheme: "paseo",
+    icon: isPersonalBuild ? "./assets/images/personal-icon.png" : "./assets/images/icon.png",
+    scheme: isPersonalBuild ? "paseo-personal" : "paseo",
     userInterfaceStyle: "automatic",
     newArchEnabled: true,
     ios: {
@@ -173,8 +201,10 @@ module.exports = ({ config } = {}) => {
     android: {
       adaptiveIcon: {
         backgroundColor: "#000000",
-        foregroundImage: "./assets/images/android-icon-foreground.png",
-        monochromeImage: "./assets/images/android-icon-monochrome.png",
+        foregroundImage: isPersonalBuild
+          ? "./assets/images/personal-adaptive-icon.png"
+          : "./assets/images/android-icon-foreground.png",
+        ...(!isPersonalBuild && { monochromeImage: "./assets/images/android-icon-monochrome.png" }),
       },
       edgeToEdgeEnabled: true,
       predictiveBackGestureEnabled: false,
@@ -263,10 +293,8 @@ module.exports = ({ config } = {}) => {
       diagnosticRevision: process.env.PASEO_DIAGNOSTIC_REVISION,
       diagnosticBuildTime: process.env.PASEO_DIAGNOSTIC_BUILD_TIME,
       router: {},
-      eas: {
-        projectId: "0e7f65ce-0367-46c8-a238-2b65963d235a",
-      },
+      ...(!isPersonalBuild ? { eas: { projectId: "0e7f65ce-0367-46c8-a238-2b65963d235a" } } : {}),
     },
-    owner: "getpaseo",
+    ...(!isPersonalBuild ? { owner: "getpaseo" } : {}),
   };
 };

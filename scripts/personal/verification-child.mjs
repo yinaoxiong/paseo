@@ -1,0 +1,11 @@
+import assert from "node:assert/strict";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { waitForVerificationStart, watchVerificationCancellation } from "./verification-start.mjs";
+watchVerificationCancellation();
+await waitForVerificationStart();
+delete process.env.PASEO_VERIFICATION_START_HANDSHAKE;
+const module = process.argv[2];
+assert.ok(module && path.isAbsolute(module), "Require an absolute business module");
+process.argv = [process.execPath, module, ...process.argv.slice(3)];
+await import(pathToFileURL(module).href);
