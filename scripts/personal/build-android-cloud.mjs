@@ -165,22 +165,43 @@ export function stripReleaseDebugSigning(gradleSource) {
   return gradleSource.slice(0, releaseStart) + cleanedRelease + gradleSource.slice(releaseEnd);
 }
 
+const ALLOWED_UNSIGNED_APK_ERRORS = new Set(["Missing META-INF/MANIFEST.MF", "No JAR signatures"]);
+
 export function assertApkUnsigned(apksignerPath, apkPath, runner = spawnSync) {
   const result = runner(apksignerPath, ["verify", "--verbose", "--print-certs", apkPath], {
     encoding: "utf8",
   });
   if (result.error) throw result.error;
+  assert.equal(result.signal ?? null, null, `apksigner terminated by signal ${result.signal}`);
   assert.notEqual(
     result.status,
     0,
     "Expected an unsigned Phase 1 APK, but apksigner reported a valid signature",
   );
-  const output = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
-  assert.match(
-    output,
-    /DOES NOT VERIFY[\s\S]*(?:No JAR signatures|No signers|Not signed)|No JAR signatures|Not signed/i,
-    `Expected unsigned APK diagnostic from apksigner, got: ${output.trim()}`,
+  assert.equal(
+    result.status,
+    1,
+    `Expected apksigner exit status 1 for an unsigned APK, got ${result.status}`,
   );
+  const lines = `${result.stdout ?? ""}\n${result.stderr ?? ""}`
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  assert.ok(
+    lines.includes("DOES NOT VERIFY"),
+    `Expected DOES NOT VERIFY from apksigner, got: ${lines.join(" | ")}`,
+  );
+  const errorLines = lines.map((line) => /^ERROR:\s*(.+)$/.exec(line)?.[1]?.trim()).filter(Boolean);
+  assert.ok(
+    errorLines.length > 0,
+    `Expected explicit unsigned APK ERROR line from apksigner, got: ${lines.join(" | ")}`,
+  );
+  for (const err of errorLines) {
+    assert.ok(
+      ALLOWED_UNSIGNED_APK_ERRORS.has(err),
+      `Unexpected apksigner error for unsigned APK: ${err}`,
+    );
+  }
 }
 
 export function parseBadging(text) {

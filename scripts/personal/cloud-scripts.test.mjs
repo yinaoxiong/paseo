@@ -151,17 +151,42 @@ test("build-android-cloud aligns badging with real app.config.js, strips debug s
   const releaseSection = cleaned.slice(cleaned.indexOf("release {"));
   assert.doesNotMatch(releaseSection.slice(0, releaseSection.indexOf("}")), /\bsigningConfig\b/);
 
-  assert.doesNotThrow(() =>
-    assertApkUnsigned("apksigner", "fake.apk", () => ({
-      status: 1,
-      stdout: "",
-      stderr: "DOES NOT VERIFY\nERROR: No JAR signatures",
-    })),
+  for (const errLine of ["Missing META-INF/MANIFEST.MF", "No JAR signatures"]) {
+    assert.doesNotThrow(() =>
+      assertApkUnsigned("apksigner", "unsigned.apk", () => ({
+        status: 1,
+        signal: null,
+        stdout: "",
+        stderr: `DOES NOT VERIFY\nERROR: ${errLine}\n`,
+      })),
+    );
+  }
+  assert.throws(
+    () =>
+      assertApkUnsigned("apksigner", "partial.apk", () => ({
+        status: 1,
+        signal: null,
+        stdout: "",
+        stderr: "DOES NOT VERIFY\nERROR: classes.dex entry not signed\n",
+      })),
+    /Unexpected apksigner error/,
+  );
+  assert.throws(
+    () =>
+      assertApkUnsigned("apksigner", "mixed.apk", () => ({
+        status: 1,
+        signal: null,
+        stdout: "",
+        stderr:
+          "DOES NOT VERIFY\nERROR: Missing META-INF/MANIFEST.MF\nERROR: ZIP central directory corrupt\n",
+      })),
+    /Unexpected apksigner error/,
   );
   assert.throws(
     () =>
       assertApkUnsigned("apksigner", "signed.apk", () => ({
         status: 0,
+        signal: null,
         stdout: "Verified",
         stderr: "",
       })),
@@ -171,10 +196,21 @@ test("build-android-cloud aligns badging with real app.config.js, strips debug s
     () =>
       assertApkUnsigned("apksigner", "corrupt.apk", () => ({
         status: 2,
+        signal: null,
         stdout: "",
         stderr: "Failed to load APK",
       })),
-    /unsigned APK diagnostic/,
+    /exit status 1/,
+  );
+  assert.throws(
+    () =>
+      assertApkUnsigned("apksigner", "killed.apk", () => ({
+        status: null,
+        signal: "SIGKILL",
+        stdout: "",
+        stderr: "",
+      })),
+    /terminated by signal/,
   );
 
   assert.doesNotThrow(() =>
