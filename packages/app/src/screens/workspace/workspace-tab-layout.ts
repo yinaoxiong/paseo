@@ -13,6 +13,10 @@ export interface WorkspaceTabLayoutMetrics {
   tabGap: number;
   minTabWidth: number;
   maxTabWidth: number;
+  /** Narrower cap when pointer tabs overflow into horizontal scroll. Defaults to `maxTabWidth`. */
+  scrollMaxTabWidth?: number;
+  /** Narrower cap for touch-first compact layouts. Defaults to `maxTabWidth`. */
+  compactMaxTabWidth?: number;
 }
 
 export interface WorkspaceTabLayoutInput {
@@ -43,12 +47,17 @@ export function computeWorkspaceTabLayout(
   input: WorkspaceTabLayoutInput,
 ): WorkspaceTabLayoutResult {
   const closeButtonPolicy: WorkspaceTabCloseButtonPolicy = input.compact ? "none" : "all";
-  const { maxTabWidth, minTabWidth } = input.metrics;
+  const {
+    maxTabWidth,
+    minTabWidth,
+    scrollMaxTabWidth = maxTabWidth,
+    compactMaxTabWidth = maxTabWidth,
+  } = input.metrics;
   if (input.tabCount === 0) {
     return {
       closeButtonPolicy,
       requiresHorizontalScrollFallback: false,
-      maxTabWidth,
+      maxTabWidth: input.compact ? compactMaxTabWidth : maxTabWidth,
     };
   }
 
@@ -58,7 +67,7 @@ export function computeWorkspaceTabLayout(
     return {
       closeButtonPolicy,
       requiresHorizontalScrollFallback: true,
-      maxTabWidth,
+      maxTabWidth: compactMaxTabWidth,
     };
   }
 
@@ -75,7 +84,11 @@ export function computeWorkspaceTabLayout(
   // Pointer layouts cap chips at their equal share and switch to horizontal scrolling once the
   // share drops below the clickable minimum.
   if (equalShare < minTabWidth) {
-    return { closeButtonPolicy, requiresHorizontalScrollFallback: true, maxTabWidth };
+    return {
+      closeButtonPolicy,
+      requiresHorizontalScrollFallback: true,
+      maxTabWidth: scrollMaxTabWidth,
+    };
   }
   return {
     closeButtonPolicy,

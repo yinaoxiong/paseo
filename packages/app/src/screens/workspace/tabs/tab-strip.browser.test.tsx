@@ -201,7 +201,7 @@ describe("TabStrip", () => {
     expect(rendered.sort()).toEqual(["b", "c"]);
   });
 
-  it("caps long titles at 160px, shrinks mixed titles within a fitting pane, and scrolls below the minimum fit boundary", async () => {
+  it("caps long titles at 260px when fitting, shrinks mixed titles within a tight pane, and caps scrolling tabs at 200px", async () => {
     const resolvePresentation = createTestTabPresentationResolver({
       short: "Hi",
       longA: "Performance Lead workspace switching blank frame investigation",
@@ -212,17 +212,18 @@ describe("TabStrip", () => {
     const scroll = () => page.getByTestId("workspace-tabs-scroll").element();
     const addButton = () => page.getByTestId("workspace-new-tab-button").element();
 
-    // 1. Wide pane: short chip stays near its natural width (>= 64, < 160), long chips cap at 160,
+    // 1. Wide pane: short chip stays near its natural width (>= 64, < 120), long chips cap at 260,
     // and the inline add button fits inside the row with zero horizontal overflow.
-    await renderStrip(ids, { resolvePresentation, availableWidth: 600 });
+    await renderStrip(ids, { resolvePresentation, availableWidth: 900 });
     const wideShort = chip("short").element().getBoundingClientRect().width;
     const wideLongA = chip("longA").element().getBoundingClientRect().width;
     const wideLongB = chip("longB").element().getBoundingClientRect().width;
     expect(wideShort).toBeGreaterThanOrEqual(63.5);
     expect(wideShort).toBeLessThan(120);
-    expect(wideLongA).toBeLessThanOrEqual(160.5);
-    expect(wideLongA).toBeGreaterThanOrEqual(155);
-    expect(wideLongB).toBeLessThanOrEqual(160.5);
+    expect(wideLongA).toBeLessThanOrEqual(260.5);
+    expect(wideLongA).toBeGreaterThanOrEqual(255);
+    expect(wideLongB).toBeLessThanOrEqual(260.5);
+    expect(wideLongB).toBeGreaterThanOrEqual(255);
     expect(addButton().getBoundingClientRect().right).toBeLessThanOrEqual(
       row().getBoundingClientRect().right + 1,
     );
@@ -244,11 +245,13 @@ describe("TabStrip", () => {
     );
     expect(scroll().scrollWidth).toBeLessThanOrEqual(scroll().clientWidth + 1);
 
-    // 3. Below minimum fit boundary (200px for 3 tabs): switches to horizontal scroll at natural
-    // widths and keeps the add button reachable in the toolbar.
+    // 3. Below minimum fit boundary (200px for 3 tabs): switches to horizontal scroll capped at
+    // 200px and keeps the add button reachable in the toolbar.
     await renderStrip(ids, { resolvePresentation, availableWidth: 200 });
     expect(scroll().scrollWidth).toBeGreaterThan(scroll().clientWidth);
-    expect(chip("longA").element().getBoundingClientRect().width).toBeGreaterThanOrEqual(155);
+    const scrollLongA = chip("longA").element().getBoundingClientRect().width;
+    expect(scrollLongA).toBeGreaterThanOrEqual(195);
+    expect(scrollLongA).toBeLessThanOrEqual(200.5);
     expect(addButton().getBoundingClientRect().right).toBeLessThanOrEqual(
       row().getBoundingClientRect().right + 1,
     );

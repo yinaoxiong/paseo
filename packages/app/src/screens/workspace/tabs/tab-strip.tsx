@@ -115,7 +115,9 @@ const TAB_CLOSE_RESERVED_PADDING_RIGHT = TAB_CLOSE_OVERLAY_RESERVED_WIDTH + SPAC
 // The tab rail only renders in the wide layout, so the device alone picks its glyph size.
 const TAB_RAIL_GLYPH_SIZE = paneContentToolbarIconSize(false);
 const TAB_MIN_WIDTH = 64;
-const TAB_MAX_WIDTH = 160;
+const TAB_MAX_WIDTH = 260;
+const TAB_SCROLL_MAX_WIDTH = 200;
+const TAB_COMPACT_MAX_WIDTH = 160;
 
 const ThemedLoadingSpinner = withUnistyles(LoadingSpinner);
 const ThemedX = withUnistyles(X);
@@ -659,6 +661,8 @@ function buildWorkspaceTabLayoutMetrics(input: {
     tabGap: TAB_CHIP_GAP,
     minTabWidth: TAB_MIN_WIDTH,
     maxTabWidth: TAB_MAX_WIDTH,
+    scrollMaxTabWidth: TAB_SCROLL_MAX_WIDTH,
+    compactMaxTabWidth: TAB_COMPACT_MAX_WIDTH,
   };
 }
 

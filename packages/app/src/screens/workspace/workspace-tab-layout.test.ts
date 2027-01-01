@@ -167,3 +167,88 @@ it("gives the tab switcher a readable popover width independent of its 16pt coun
   }) as Array<{ minWidth?: number }>;
   expect(frame[0].minWidth).toBeGreaterThanOrEqual(320);
 });
+
+describe("computeWorkspaceTabLayout tiered maxTabWidth caps", () => {
+  const tieredMetrics = {
+    rowHorizontalInset: 0,
+    actionsReservedWidth: 120,
+    rowPaddingHorizontal: 8,
+    tabGap: 4,
+    minTabWidth: 64,
+    maxTabWidth: 260,
+    scrollMaxTabWidth: 200,
+    compactMaxTabWidth: 160,
+  };
+
+  it.each([
+    {
+      case: "a wide fitting desktop row",
+      viewportWidth: 1200,
+      tabCount: 3,
+      compact: false,
+      expected: 260,
+      scroll: false,
+    },
+    {
+      case: "a medium fitting desktop row",
+      viewportWidth: 900,
+      tabCount: 4,
+      compact: false,
+      expected: 187,
+      scroll: false,
+    },
+    {
+      case: "the minimum fit boundary",
+      viewportWidth: 408,
+      tabCount: 4,
+      compact: false,
+      expected: 64,
+      scroll: false,
+    },
+    {
+      case: "a scrolling desktop row",
+      viewportWidth: 407,
+      tabCount: 4,
+      compact: false,
+      expected: 200,
+      scroll: true,
+    },
+    {
+      case: "a compact row",
+      viewportWidth: 500,
+      tabCount: 4,
+      compact: true,
+      expected: 160,
+      scroll: true,
+    },
+    {
+      case: "an empty desktop row",
+      viewportWidth: 500,
+      tabCount: 0,
+      compact: false,
+      expected: 260,
+      scroll: false,
+    },
+    {
+      case: "an empty compact row",
+      viewportWidth: 500,
+      tabCount: 0,
+      compact: true,
+      expected: 160,
+      scroll: false,
+    },
+  ])(
+    "caps each tab at $expected in $case",
+    ({ viewportWidth, tabCount, compact, expected, scroll }) => {
+      const result = computeWorkspaceTabLayout({
+        viewportWidth,
+        tabCount,
+        metrics: tieredMetrics,
+        compact,
+      });
+
+      expect(result.maxTabWidth).toBe(expected);
+      expect(result.requiresHorizontalScrollFallback).toBe(scroll);
+    },
+  );
+});
