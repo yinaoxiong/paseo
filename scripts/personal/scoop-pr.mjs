@@ -9,6 +9,8 @@ import { windowsArtifactNames } from "./windows-artifacts.mjs";
 
 export const scoopRepository = "yinaoxiong/scoop-bucket";
 export const scoopManifestPath = "bucket/paseo.json";
+const legacyPersonalRepository = "yinaoxiong/paseo-private";
+const legacyPrivateReleaseNotePrefix = "Private release: use bin/Install-Paseo.ps1";
 
 function versionParts(version) {
   const match = /^(\d+)\.(\d+)\.(\d+)\+personal\.([1-9]\d{0,2})$/.exec(version);
@@ -24,13 +26,24 @@ export function scoopManifestUpdate(current, release, asset) {
   const next = versionParts(release.version);
   const diff = next.findIndex((part, index) => part !== old[index]);
   assert.ok(diff === -1 || next[diff] > old[diff], "Scoop downgrade refused");
-  assert.equal(current.homepage, `https://github.com/${personalRepository}`);
+  const expectedHomepage = `https://github.com/${personalRepository}`;
+  const legacyHomepage = `https://github.com/${legacyPersonalRepository}`;
+  assert.ok(
+    current.homepage === expectedHomepage || current.homepage === legacyHomepage,
+    `Unexpected Scoop homepage: ${current.homepage}`,
+  );
   assert.deepEqual(Object.keys(current.architecture), ["64bit"]);
   const result = structuredClone(current);
   result.version = release.version;
+  result.homepage = expectedHomepage;
   result.architecture["64bit"].url =
     `https://github.com/${personalRepository}/releases/download/${encodeURIComponent(release.tag)}/${asset.name}`;
   result.architecture["64bit"].hash = asset.sha256;
+  if (Array.isArray(result.notes)) {
+    result.notes = result.notes.filter(
+      (note) => !(typeof note === "string" && note.startsWith(legacyPrivateReleaseNotePrefix)),
+    );
+  }
   if (diff === -1) assert.deepEqual(result, current, "Same-version Scoop payload or URL changed");
   return { changed: diff !== -1, manifest: result };
 }

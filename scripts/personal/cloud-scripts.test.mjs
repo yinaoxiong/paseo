@@ -295,4 +295,41 @@ test("scoop-pr targets yinaoxiong/paseo and refuses downgrades", () => {
       ),
     /downgrade refused/i,
   );
+
+  const legacyCurrent = {
+    version: "0.23.2+personal.2",
+    homepage: "https://github.com/yinaoxiong/paseo-private",
+    architecture: {
+      "64bit": {
+        url: "https://github.com/yinaoxiong/paseo-private/releases/download/personal%2Fv0.23.2-r2/Paseo-0.23.2+personal.2-windows-x64.zip",
+        hash: "b".repeat(64),
+      },
+    },
+    notes: [
+      "Private release: use bin/Install-Paseo.ps1 from the personal bucket repository to download with GitHub CLI before Scoop installation/update.",
+      "Close Paseo before updates.",
+    ],
+  };
+  const migrated = scoopManifestUpdate(
+    legacyCurrent,
+    { version: "0.23.3+personal.1", tag: "personal/v0.23.3-r1" },
+    { name: "Paseo-0.23.3+personal.1-windows-x64.zip", sha256: "c".repeat(64) },
+  );
+  assert.equal(migrated.changed, true);
+  assert.equal(migrated.manifest.homepage, "https://github.com/yinaoxiong/paseo");
+  assert.equal(
+    migrated.manifest.architecture["64bit"].url,
+    "https://github.com/yinaoxiong/paseo/releases/download/personal%2Fv0.23.3-r1/Paseo-0.23.3+personal.1-windows-x64.zip",
+  );
+  assert.deepEqual(migrated.manifest.notes, ["Close Paseo before updates."]);
+
+  assert.throws(
+    () =>
+      scoopManifestUpdate(
+        { ...legacyCurrent, homepage: "https://github.com/other/paseo" },
+        { version: "0.23.3+personal.1", tag: "personal/v0.23.3-r1" },
+        { name: "Paseo-0.23.3+personal.1-windows-x64.zip", sha256: "c".repeat(64) },
+      ),
+    /Unexpected Scoop homepage/,
+  );
 });
