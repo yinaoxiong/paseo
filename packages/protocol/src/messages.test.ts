@@ -642,6 +642,37 @@ test.each(["all", "base", "uncommitted"] as const)(
   },
 );
 
+describe("pure agent unarchive protocol", () => {
+  test("accepts the explicit request and exact state-change receipt", () => {
+    const request = { type: "agent.unarchive.request", agentId: "agent", requestId: "restore" };
+    expect(SessionInboundMessageSchema.parse(request)).toEqual(request);
+    const response = {
+      type: "agent.unarchive.response",
+      payload: {
+        agentId: "agent",
+        requestId: "restore",
+        archivedAt: null,
+        changed: false,
+        error: null,
+      },
+    };
+    expect(SessionOutboundMessageSchema.parse(response)).toEqual(response);
+  });
+  test("keeps the capability optional for old servers", () => {
+    expect(
+      parseServerInfoStatusPayload({ status: "server_info", serverId: "old" }).features
+        ?.unarchiveAgent,
+    ).toBeUndefined();
+    expect(
+      parseServerInfoStatusPayload({
+        status: "server_info",
+        serverId: "new",
+        features: { unarchiveAgent: true },
+      }).features?.unarchiveAgent,
+    ).toBe(true);
+  });
+});
+
 describe("terminal collection protocol compatibility", () => {
   test("accepts released directory observations and their snapshots", () => {
     expect(

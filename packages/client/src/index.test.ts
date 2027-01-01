@@ -2775,7 +2775,7 @@ test("agent handle unarchive clears the cached archive timestamp", async () => {
 
   const unarchived = agent.unarchive();
   expect(lastSent(ws)).toMatchObject({ type: "agent.unarchive.request", agentId: "agent_sdk" });
-  answer(ws, "agent.unarchive.response", { agentId: "agent_sdk", error: null });
+  answer(ws, "agent.unarchive.response", { agentId: "agent_sdk", changed: true, error: null });
   await unarchived;
 
   expect(agent.current()).not.toBeNull();
@@ -5335,3 +5335,74 @@ test("re-exports DictationStreamError with structured retry metadata", () => {
   expect(minimal.reasonCode).toBeUndefined();
   expect(minimal.missingModelIds).toBeUndefined();
 });
+
+test("agent handle pure unarchive updates cached metadata without refreshing or prompting", async () => {
+  const { client, ws } = await connectClient({ unarchiveAgent: true });
+  const agent = client.agents.ref("agent_sdk");
+  const refresh = agent.refresh();
+  const request = parseSentSessionMessage(ws.sent.at(-1));
+  ws.message(
+    sessionMessage({
+      type: "fetch_agent_response",
+      payload: {
+        requestId: request.requestId,
+        error: null,
+        agent: createAgent({ archivedAt: "2026-05-16T01:00:00.000Z" }),
+      },
+    }),
+  );
+  await refresh;
+  const count = ws.sent.length;
+  const restored = agent.unarchive();
+  const restoreRequest = parseSentSessionMessage(ws.sent.at(-1));
+  expect(restoreRequest).toMatchObject({ type: "agent.unarchive.request", agentId: "agent_sdk" });
+  ws.message(
+    sessionMessage({
+      type: "agent.unarchive.response",
+      payload: {
+        requestId: restoreRequest.requestId,
+        error: null,
+        agentId: "agent_sdk",
+        archivedAt: null,
+        changed: true,
+      },
+    }),
+  );
+  await expect(restored).resolves.toEqual({
+    agentId: "agent_sdk",
+    archivedAt: null,
+    changed: true,
+  });
+  expect(agent.archivedAt).toBeNull();
+  expect(ws.sent).toHaveLength(count + 1);
+  await client.close();
+});
+
+test.each([false, undefined])(
+  "unarchive distinguishes a no-op from a missing receipt (changed %s)",
+  async (changed) => {
+    const { client, ws } = await connectClient({ unarchiveAgent: true });
+    try {
+      const agent = client.agents.ref("agent_sdk");
+      const before = ws.sent.length;
+      const pending = agent.unarchive();
+      const { requestId } = parseSentSessionMessage(ws.sent.at(-1));
+      ws.message(
+        sessionMessage({
+          type: "agent.unarchive.response",
+          payload: { agentId: "agent_sdk", requestId, archivedAt: null, changed, error: null },
+        }),
+      );
+      if (changed === false)
+        await expect(pending).resolves.toEqual({
+          agentId: "agent_sdk",
+          archivedAt: null,
+          changed: false,
+        });
+      else await expect(pending).rejects.toMatchObject({ outcome: "unknown" });
+      expect(ws.sent).toHaveLength(before + 1);
+    } finally {
+      await client.close();
+    }
+  },
+);

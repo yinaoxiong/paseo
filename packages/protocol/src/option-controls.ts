@@ -48,6 +48,7 @@ function featureFromControl(control: AgentOptionControl, effective: ProviderOpti
     label: control.label,
     ...describe(control),
     ...(control.desktopTrigger ? { desktopTrigger: control.desktopTrigger } : {}),
+    ...(control.status ? { status: control.status } : {}),
     value: selectedChoice(control, effective),
     options: control.choices.map((choice) => ({
       id: choice.value,
@@ -83,6 +84,7 @@ function controlFromFeature(feature: AgentFeature): AgentOptionControl {
     type: "select",
     ...descriptor,
     ...(feature.desktopTrigger ? { desktopTrigger: feature.desktopTrigger } : {}),
+    ...(feature.status ? { status: feature.status } : {}),
     ...(defaultChoice ? { defaultValue: defaultChoice.id } : {}),
     choices: feature.options.map((option) => ({
       value: option.id,

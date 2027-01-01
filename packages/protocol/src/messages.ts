@@ -523,6 +523,13 @@ export const AgentFeatureToggleSchema = z.object({
   value: z.boolean(),
 });
 
+export const AgentOptionStatusSchema = z.object({
+  phase: z.enum(["applied", "pending", "applying", "error"]),
+  message: z.string(),
+  appliedValue: z.string(),
+  observedWindow: z.number().positive().optional(),
+});
+
 export const AgentFeatureSelectSchema = z.object({
   type: z.literal("select"),
   id: z.string(),
@@ -531,6 +538,7 @@ export const AgentFeatureSelectSchema = z.object({
   tooltip: z.string().optional(),
   icon: z.string().optional(),
   desktopTrigger: z.enum(["icon", "label"]).optional(),
+  status: AgentOptionStatusSchema.optional(),
   value: z.string().nullable(),
   options: z.array(AgentSelectOptionSchema),
 });
@@ -564,6 +572,7 @@ export const AgentOptionSelectControlSchema = z.object({
   tooltip: z.string().optional(),
   icon: z.string().optional(),
   desktopTrigger: z.enum(["icon", "label"]).optional(),
+  status: AgentOptionStatusSchema.optional(),
   defaultValue: z.string().optional(),
   choices: z.array(AgentOptionChoiceSchema),
 });
@@ -3832,6 +3841,27 @@ export const NetworkTunnelCreateTicketRequestSchema = z.object({
   requestId: z.string(),
 });
 
+export const FileDownloadRequestSchema = z.object({
+  type: z.literal("fs.download.request"),
+  expectedRevision: z.string().optional(),
+  cwd: z.string().min(1),
+  path: z.string().min(1),
+  requestId: z.string().min(1).max(128),
+});
+
+export const FileDownloadAckRequestSchema = z.object({
+  type: z.literal("fs.download.ack.request"),
+  transferId: z.string().min(1).max(128),
+  bytesWritten: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  requestId: z.string(),
+});
+
+export const FileDownloadCancelRequestSchema = z.object({
+  type: z.literal("fs.download.cancel.request"),
+  transferId: z.string().min(1).max(128),
+  requestId: z.string(),
+});
+
 export const FileUploadRequestSchema = z.object({
   type: z.literal("file.upload.request"),
   fileName: z.string().min(1),
@@ -4562,6 +4592,9 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   ProjectIconRequestSchema,
   ProjectIconGetRequestSchema,
   FileDownloadTokenRequestSchema,
+  FileDownloadRequestSchema,
+  FileDownloadAckRequestSchema,
+  FileDownloadCancelRequestSchema,
   FileUploadRequestSchema,
   ClearAgentAttentionMessageSchema,
   ClientHeartbeatMessageSchema,
@@ -4797,6 +4830,11 @@ export const ServerInfoStatusPayloadSchema = z
     // COMPAT(providersSnapshot): added in v0.1.48, remove gating when all clients use snapshot
     features: z
       .object({
+        // COMPAT(streamingFileDownloads): added in v0.11.2+personal.7; remove gate after
+        // 2027-04-13 once supported hosts provide receiver-acknowledged file writes.
+        streamingFileDownloads: z.boolean().optional(),
+        codexContextWindow: z.boolean().optional(),
+        scheduleAgentSettings: z.boolean().optional(),
         // COMPAT(agentRequestReceipts): added in v0.8.0; remove gate after 2027-03-05.
         agentRequestReceipts: z.boolean().optional(),
         // COMPAT(workspaceRequestReceipts): added in v0.8.0; remove gate after 2027-03-07.
@@ -6915,6 +6953,8 @@ export const AgentUnarchiveResponseMessageSchema = z.object({
   payload: z.object({
     requestId: z.string(),
     agentId: z.string(),
+    archivedAt: z.null().optional(),
+    changed: z.boolean().optional(),
     error: z.string().nullable(),
   }),
 });
@@ -7982,6 +8022,7 @@ export const FileDownloadTokenResponseSchema = z.object({
     fileName: z.string().nullable(),
     mimeType: z.string().nullable(),
     size: z.number().nullable(),
+    revision: z.string().optional(),
     error: z.string().nullable(),
     requestId: z.string(),
   }),
@@ -8003,6 +8044,21 @@ export const FileUploadResponseSchema = z.object({
     file: UploadedFileAttachmentSchema.nullable(),
     error: z.string().nullable(),
   }),
+});
+
+export const FileDownloadResponseSchema = z.object({
+  type: z.literal("fs.download.response"),
+  payload: z.object({ requestId: z.string(), error: z.string().nullable() }),
+});
+
+export const FileDownloadAckResponseSchema = z.object({
+  type: z.literal("fs.download.ack.response"),
+  payload: z.object({ requestId: z.string(), error: z.string().nullable() }),
+});
+
+export const FileDownloadCancelResponseSchema = z.object({
+  type: z.literal("fs.download.cancel.response"),
+  payload: z.object({ requestId: z.string(), error: z.string().nullable() }),
 });
 
 export const ListProviderModelsResponseMessageSchema = z.object({
@@ -9287,6 +9343,9 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   ProjectIconResponseSchema,
   ProjectIconGetResponseSchema,
   FileDownloadTokenResponseSchema,
+  FileDownloadResponseSchema,
+  FileDownloadAckResponseSchema,
+  FileDownloadCancelResponseSchema,
   FileUploadResponseSchema,
   ListProviderModelsResponseMessageSchema,
   ListProviderModesResponseMessageSchema,
@@ -9826,6 +9885,9 @@ export type ProjectIconGetRequest = z.infer<typeof ProjectIconGetRequestSchema>;
 export type ProjectIconGetResponse = z.infer<typeof ProjectIconGetResponseSchema>;
 export type ProjectIcon = z.infer<typeof ProjectIconSchema>;
 export type FileDownloadTokenRequest = z.infer<typeof FileDownloadTokenRequestSchema>;
+export type FileDownloadRequest = z.infer<typeof FileDownloadRequestSchema>;
+export type FileDownloadAckRequest = z.infer<typeof FileDownloadAckRequestSchema>;
+export type FileDownloadCancelRequest = z.infer<typeof FileDownloadCancelRequestSchema>;
 export type FileDownloadTokenResponse = z.infer<typeof FileDownloadTokenResponseSchema>;
 export type NetworkTunnelCreateTicketRequest = z.infer<
   typeof NetworkTunnelCreateTicketRequestSchema

@@ -3,7 +3,7 @@
 // @getpaseo/server and its heavy subpaths external so daemon spawning and heavy commands
 // resolve from the installed @getpaseo/server package.
 
-import { readFile, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
@@ -30,7 +30,6 @@ export async function buildCli(options = {}) {
   const outDir = options.outDir ?? defaultOutDir;
   const minify = options.minify ?? true;
   const clean = options.clean ?? true;
-  const pkg = JSON.parse(await readFile(path.join(packageRoot, "package.json"), "utf8"));
 
   if (clean) {
     await rm(outDir, { recursive: true, force: true });
@@ -51,9 +50,6 @@ export async function buildCli(options = {}) {
     target: "node22",
     ...(options.conditions ? { conditions: options.conditions } : {}),
     chunkNames: "chunks/[name]-[hash]",
-    define: {
-      __PASEO_CLI_VERSION__: JSON.stringify(pkg.version),
-    },
     external: [
       // Optional native addons probed by `ws` at runtime.
       "bufferutil",

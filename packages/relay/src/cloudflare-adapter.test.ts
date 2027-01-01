@@ -380,6 +380,30 @@ describe("RelayDurableObject frame buffering on send failure", () => {
 });
 
 describe("relay worker endpoint routing", () => {
+  it("an explicitly empty upstream routes locally without an external fetch", async () => {
+    const externalFetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValue(new Error("An empty upstream must not contact an external service"));
+    const localFetch = vi.fn(async () => new Response("owned-local-relay"));
+    const idFromName = vi.fn((name: string) => ({ toString: () => name }));
+    const env: RelayEnvArg = {
+      PASEO_RELAY_UPSTREAM: "",
+      RELAY: { idFromName, get: () => ({ fetch: localFetch }) },
+    };
+    try {
+      const response = await relayWorker.fetch(
+        new Request("https://relay.test/ws?serverId=owned-local-probe&role=server&v=2"),
+        env,
+      );
+      expect(idFromName).toHaveBeenCalledWith("relay-v2:owned-local-probe");
+      expect(localFetch).toHaveBeenCalledTimes(1);
+      await expect(response.text()).resolves.toBe("owned-local-relay");
+      expect(externalFetch).not.toHaveBeenCalled();
+    } finally {
+      externalFetch.mockRestore();
+    }
+  });
+
   it("routes missing v to legacy v1 isolated DO ids", async () => {
     const fetch = vi.fn(
       async (request: Request) => new Response(`ok:${new URL(request.url).searchParams.get("v")}`),

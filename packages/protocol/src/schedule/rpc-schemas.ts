@@ -1,13 +1,13 @@
 import { z } from "zod";
 import {
+  CompatibleScheduleSummarySchema,
+  CompatibleScheduleTargetSchema,
+  CompatibleStoredScheduleSchema,
   ScheduleCadenceSchema,
   ScheduleRunSchema,
-  ScheduleSummarySchema,
-  StoredScheduleSchema,
-  ScheduleTargetSchema,
 } from "./types.js";
 
-const ScheduleCreateNewAgentConfigSchema = ScheduleTargetSchema.options[1].shape.config;
+const ScheduleCreateNewAgentConfigSchema = CompatibleScheduleTargetSchema.options[1].shape.config;
 
 const ScheduleCreateTargetSchema = z.discriminatedUnion("type", [
   z.object({
@@ -82,6 +82,9 @@ const ScheduleUpdateNewAgentConfigSchema = z.object({
   model: z.string().trim().min(1).nullable().optional(),
   modeId: z.string().trim().min(1).nullable().optional(),
   thinkingOptionId: z.string().trim().min(1).nullable().optional(),
+  providerOptions: z.record(z.string(), z.unknown()).nullable().optional(),
+  // COMPAT(featureValues): older update requests use this alias.
+  featureValues: z.record(z.string(), z.unknown()).nullable().optional(),
   archiveOnFinish: z.boolean().optional(),
   isolation: z.enum(["local", "worktree"]).optional(),
   cwd: z.string().trim().min(1).optional(),
@@ -103,7 +106,7 @@ export const ScheduleCreateResponseSchema = z.object({
   type: z.literal("schedule/create/response"),
   payload: z.object({
     requestId: z.string(),
-    schedule: ScheduleSummarySchema.nullable(),
+    schedule: CompatibleScheduleSummarySchema.nullable(),
     error: z.string().nullable(),
   }),
 });
@@ -112,7 +115,7 @@ export const ScheduleListResponseSchema = z.object({
   type: z.literal("schedule/list/response"),
   payload: z.object({
     requestId: z.string(),
-    schedules: z.array(ScheduleSummarySchema),
+    schedules: z.array(CompatibleScheduleSummarySchema),
     error: z.string().nullable(),
   }),
 });
@@ -121,8 +124,9 @@ export const ScheduleInspectResponseSchema = z.object({
   type: z.literal("schedule/inspect/response"),
   payload: z.object({
     requestId: z.string(),
-    schedule: StoredScheduleSchema.nullable(),
+    schedule: CompatibleStoredScheduleSchema.nullable(),
     error: z.string().nullable(),
+    supportsProviderOptionsUpdate: z.literal(true).optional(),
   }),
 });
 
@@ -139,7 +143,7 @@ export const SchedulePauseResponseSchema = z.object({
   type: z.literal("schedule/pause/response"),
   payload: z.object({
     requestId: z.string(),
-    schedule: ScheduleSummarySchema.nullable(),
+    schedule: CompatibleScheduleSummarySchema.nullable(),
     error: z.string().nullable(),
   }),
 });
@@ -148,7 +152,7 @@ export const ScheduleResumeResponseSchema = z.object({
   type: z.literal("schedule/resume/response"),
   payload: z.object({
     requestId: z.string(),
-    schedule: ScheduleSummarySchema.nullable(),
+    schedule: CompatibleScheduleSummarySchema.nullable(),
     error: z.string().nullable(),
   }),
 });
@@ -166,7 +170,7 @@ export const ScheduleRunOnceResponseSchema = z.object({
   type: z.literal("schedule/run-once/response"),
   payload: z.object({
     requestId: z.string(),
-    schedule: StoredScheduleSchema.nullable(),
+    schedule: CompatibleStoredScheduleSchema.nullable(),
     error: z.string().nullable(),
   }),
 });
@@ -175,7 +179,7 @@ export const ScheduleUpdateResponseSchema = z.object({
   type: z.literal("schedule/update/response"),
   payload: z.object({
     requestId: z.string(),
-    schedule: StoredScheduleSchema.nullable(),
+    schedule: CompatibleStoredScheduleSchema.nullable(),
     error: z.string().nullable(),
   }),
 });

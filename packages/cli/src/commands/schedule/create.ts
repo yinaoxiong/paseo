@@ -19,6 +19,10 @@ export interface ScheduleCreateOptions extends ScheduleCommandOptions {
   provider?: string;
   mode?: string;
   thinking?: string;
+  featuresJson?: string;
+  clearFeatures?: boolean;
+  clearMode?: boolean;
+  clearThinking?: boolean;
   cwd?: string;
   archiveOnFinish?: boolean;
   maxRuns?: string;
@@ -42,6 +46,10 @@ export async function runCreateCommand(
     target: options.target,
     provider: options.provider,
     mode: options.mode,
+    featuresJson: options.featuresJson,
+    clearFeatures: options.clearFeatures,
+    clearMode: options.clearMode,
+    clearThinking: options.clearThinking,
     thinking: options.thinking,
     cwd: options.cwd,
     archiveOnFinish: options.archiveOnFinish,

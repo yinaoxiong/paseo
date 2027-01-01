@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { AgentProviderSchema } from "../provider-manifest.js";
 
+export { normalizeScheduleTarget, normalizeScheduleUpdateConfig } from "./normalize-options.js";
+
 export const ScheduleStatusSchema = z.enum(["active", "paused", "completed"]);
 export type ScheduleStatus = z.infer<typeof ScheduleStatusSchema>;
 
@@ -34,14 +36,24 @@ export const ScheduleTargetSchema = z.discriminatedUnion("type", [
       isolation: z.enum(["local", "worktree"]).optional(),
       title: z.string().trim().min(1).nullable().optional(),
       providerOptions: z.record(z.string(), z.unknown()).optional(),
-      // COMPAT(featureValues): added in v0.15.0, remove after 2027-05-01. Folded into providerOptions.
-      featureValues: z.record(z.string(), z.unknown()).optional(),
       systemPrompt: z.string().optional(),
       mcpServers: z.record(z.string(), z.unknown()).optional(),
     }),
   }),
 ]);
 export type ScheduleTarget = z.infer<typeof ScheduleTargetSchema>;
+const [AgentScheduleTargetSchema, NewAgentScheduleTargetSchema] = ScheduleTargetSchema.options;
+const CompatibleScheduleTargetSchema = z.discriminatedUnion("type", [
+  AgentScheduleTargetSchema,
+  NewAgentScheduleTargetSchema.extend({
+    config: NewAgentScheduleTargetSchema.shape.config.extend({
+      // COMPAT(featureValues): added in v0.15.0, remove after 2027-05-01.
+      featureValues: z.record(z.string(), z.unknown()).optional(),
+    }),
+  }),
+]);
+export { CompatibleScheduleTargetSchema };
+export type ScheduleTargetInput = z.infer<typeof CompatibleScheduleTargetSchema>;
 
 export const ScheduleRunSchema = z.object({
   id: z.string(),
@@ -73,17 +85,21 @@ export const StoredScheduleSchema = z.object({
   runs: z.array(ScheduleRunSchema),
 });
 export type StoredSchedule = z.infer<typeof StoredScheduleSchema>;
+export const CompatibleStoredScheduleSchema = StoredScheduleSchema.extend({
+  target: CompatibleScheduleTargetSchema,
+});
 
 export const ScheduleSummarySchema = StoredScheduleSchema.omit({
   runs: true,
 });
 export type ScheduleSummary = z.infer<typeof ScheduleSummarySchema>;
+export const CompatibleScheduleSummarySchema = CompatibleStoredScheduleSchema.omit({ runs: true });
 
 export interface CreateScheduleInput {
   name?: string | null;
   prompt: string;
   cadence: ScheduleCadence;
-  target: ScheduleTarget;
+  target: ScheduleTargetInput;
   maxRuns?: number | null;
   expiresAt?: string | null;
   runOnCreate?: boolean | null;
@@ -94,10 +110,16 @@ export interface UpdateScheduleNewAgentConfig {
   model?: string | null;
   modeId?: string | null;
   thinkingOptionId?: string | null;
+  providerOptions?: Record<string, unknown> | null;
   archiveOnFinish?: boolean;
   isolation?: "local" | "worktree";
   cwd?: string;
 }
+
+export type UpdateScheduleNewAgentConfigInput = UpdateScheduleNewAgentConfig & {
+  /** Compatibility for clients that still send the pre-providerOptions patch. */
+  featureValues?: Record<string, unknown> | null;
+};
 
 export interface UpdateScheduleInput {
   id: string;

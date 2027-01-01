@@ -37,6 +37,11 @@ import type {
   ProjectRemoveBlockedWorkspace,
 } from "@getpaseo/protocol/messages";
 import type { DaemonClientsSnapshot, HelloClientInfo } from "@getpaseo/protocol/daemon-clients";
+import {
+  normalizeScheduleTarget,
+  normalizeScheduleUpdateConfig,
+} from "@getpaseo/protocol/schedule/normalize-options";
+import type { UpdateScheduleNewAgentConfigInput } from "@getpaseo/protocol/schedule/types";
 import type { PluginListingDetail, PluginListingIndex } from "@getpaseo/protocol/plugin-registry";
 import { legacyUsageIcon } from "./legacy-usage-icons.js";
 import { toRequestAbortError } from "./request-options/index.js";
@@ -83,6 +88,15 @@ import type { SessionEventSubscription, WSOutboundMessage } from "@getpaseo/prot
 import type { WirePath } from "@getpaseo/protocol/validation/unknown-variants";
 import type { LocalSpeechModel } from "@getpaseo/protocol/speech/rpc-schemas";
 import { CLIENT_CAPS, type ClientCapability } from "@getpaseo/protocol/client-capabilities";
+import {
+  FileDownloadReceiver,
+  FileDownloadCancelledError,
+  throwIfFileDownloadAborted,
+  type DownloadFileOptions,
+  type DownloadMetadata,
+} from "./file-download.js";
+export type { DownloadFileOptions, DownloadMetadata, DownloadSink } from "./file-download.js";
+export { FileDownloadCancelledError, throwIfFileDownloadAborted } from "./file-download.js";
 import type { AgentAttentionNotificationPayload } from "@getpaseo/protocol/agent-attention-notification";
 import type { NotificationPreferences } from "@getpaseo/protocol/notification-preferences";
 import { MAX_WEBSOCKET_MESSAGE_BYTES } from "@getpaseo/protocol/websocket-message-limit";
@@ -1453,6 +1467,7 @@ export interface CreateScheduleOptions {
           modeId?: string;
           model?: string;
           thinkingOptionId?: string;
+          featureValues?: Record<string, unknown>;
           archiveOnFinish?: boolean;
           isolation?: "local" | "worktree";
           title?: string | null;
@@ -1472,15 +1487,7 @@ export interface InspectScheduleOptions {
   requestId?: string;
   timeout?: number;
 }
-export interface UpdateScheduleNewAgentConfig {
-  provider?: string;
-  model?: string | null;
-  modeId?: string | null;
-  thinkingOptionId?: string | null;
-  archiveOnFinish?: boolean;
-  isolation?: "local" | "worktree";
-  cwd?: string;
-}
+export type UpdateScheduleNewAgentConfig = UpdateScheduleNewAgentConfigInput;
 export interface UpdateScheduleOptions {
   id: string;
   name?: string | null;
@@ -2118,6 +2125,26 @@ function pickProviderSwitchTarget(target: AgentProviderSwitchTarget): AgentProvi
   };
 }
 
+function normalizeScheduleMessage(msg: SessionOutboundMessage): void {
+  switch (msg.type) {
+    case "schedule/list/response":
+      for (const schedule of msg.payload.schedules) {
+        schedule.target = normalizeScheduleTarget(schedule.target);
+      }
+      break;
+    case "schedule/create/response":
+    case "schedule/inspect/response":
+    case "schedule/pause/response":
+    case "schedule/resume/response":
+    case "schedule/run-once/response":
+    case "schedule/update/response":
+      if (msg.payload.schedule) {
+        msg.payload.schedule.target = normalizeScheduleTarget(msg.payload.schedule.target);
+      }
+      break;
+  }
+}
+
 export class DaemonClientCore {
   private readonly codec: DaemonProtocolCodec;
   private readonly providerSnapshotUpdates = new ProviderSnapshotUpdates({
@@ -2232,6 +2259,7 @@ export class DaemonClientCore {
   private completedBinaryFileReads = new Map<string, FileReadResult>();
   private readonly pluginClientBundles: PluginClientBundleCache;
   private logger: Logger;
+  private readonly streamingDownloads = new Map<string, FileDownloadReceiver>();
   private pendingSendQueue: PendingSend[] = [];
   /**
    * Lowest relay endpoint security this client accepts on its next attempt.
@@ -4517,6 +4545,8 @@ export class DaemonClientCore {
     if (options.metadata !== undefined) this.requireEntityMetadata();
     const config = resolveAgentConfig(options);
     this.requireToolPolicyEvaluation(config.toolPolicy);
+    this.requireContextWindowSettings(config.featureValues);
+    this.requireContextWindowSettings(config.providerOptions);
     const result = await this.creations.createAgent({
       ...options,
       config: this.carriesLegacyOptions(config)
@@ -4663,6 +4693,13 @@ export class DaemonClientCore {
     agentId: string,
     options: { requestId?: string; timeout?: number } = {},
   ): Promise<void> {
+    await this.unarchiveAgentWithReceipt(agentId, options);
+  }
+
+  async unarchiveAgentWithReceipt(
+    agentId: string,
+    options: { requestId?: string; timeout?: number } = {},
+  ) {
     // COMPAT(unarchiveAgent): added in v0.23.0, remove gate after 2027-06-16.
     if (this.hostFeatures()?.unarchiveAgent !== true) {
       throw new HostFeatureUnsupportedError(
@@ -4681,6 +4718,7 @@ export class DaemonClientCore {
     if (payload.error) {
       throw new Error(payload.error);
     }
+    return payload;
   }
 
   async detachAgent(agentId: string): Promise<void> {
@@ -5956,6 +5994,7 @@ export class DaemonClientCore {
     value: unknown,
     options?: { expectedProvider?: AgentProvider },
   ): Promise<void> {
+    this.requireContextWindowSettings({ [featureId]: value });
     const requestId = this.createRequestId();
     const message = this.codec.parseInbound({
       type: "set_agent_feature_request",
@@ -5993,6 +6032,7 @@ export class DaemonClientCore {
     patch: Record<string, unknown>,
     options?: { expectedProvider?: AgentProvider },
   ): Promise<AgentProviderNotice | null> {
+    this.requireContextWindowSettings(patch);
     const legacy = this.legacyProviderOptions();
     if (legacy) {
       // COMPAT(providerOptionControls): added in v0.15.0, remove after 2027-05-01.
@@ -6065,6 +6105,8 @@ export class DaemonClientCore {
     config: AgentConfigApply,
     options?: DaemonRequestOptions & { expectedProvider?: AgentProvider },
   ): Promise<AgentProviderNotice | null> {
+    this.requireContextWindowSettings(config.featureValues);
+    this.requireContextWindowSettings(config.options);
     // COMPAT(agentConfigApply): added in v0.3.2, remove gate after 2027-02-11.
     if (this.hostFeatures()?.agentConfigApply !== true) {
       throw new HostFeatureUnsupportedError(
@@ -7146,6 +7188,16 @@ export class DaemonClientCore {
     });
   }
 
+  private checkWorkspaceAgentSettings(
+    agentConfig: ReturnType<typeof resolveAgentConfig> | undefined,
+  ): void {
+    this.requireToolPolicyEvaluation(agentConfig?.toolPolicy);
+    if (agentConfig) {
+      this.requireContextWindowSettings(agentConfig.featureValues);
+      this.requireContextWindowSettings(agentConfig.providerOptions);
+    }
+  }
+
   async createWorkspace(
     input: CreateWorkspaceRequestOptions,
     requestId?: string,
@@ -7160,7 +7212,7 @@ export class DaemonClientCore {
     let agentConfig = input.agent
       ? resolveAgentConfig(input.agent, firstAgentCwdSource(input.source))
       : undefined;
-    this.requireToolPolicyEvaluation(agentConfig?.toolPolicy);
+    this.checkWorkspaceAgentSettings(agentConfig);
     if (agentConfig && this.carriesLegacyOptions(agentConfig)) {
       agentConfig = await this.routeLegacyCreateConfig(agentConfig);
     }
@@ -7419,6 +7471,60 @@ export class DaemonClientCore {
     }
     const { status: _status, ...file } = result;
     return file;
+  }
+
+  async downloadFile(options: DownloadFileOptions): Promise<DownloadMetadata> {
+    if (!this.lastServerInfoMessage?.features?.streamingFileDownloads) {
+      throw new Error("Update the Host to support Relay file downloads");
+    }
+    throwIfFileDownloadAborted(options.signal);
+    if (this.streamingDownloads.size !== 0) throw new Error("A file download is already active");
+    const requestId = this.createRequestId(options.requestId);
+    const receiver = new FileDownloadReceiver({
+      sink: options.sink,
+      acknowledge: (bytesWritten) =>
+        this.sendSessionMessageStrict({
+          type: "fs.download.ack.request",
+          transferId: requestId,
+          bytesWritten,
+          requestId: this.createRequestId(),
+        }),
+      cancel: () => {
+        if (!this.isConnected) return;
+        try {
+          void this.sendSessionMessageStrict({
+            type: "fs.download.cancel.request",
+            transferId: requestId,
+            requestId: this.createRequestId(),
+          }).catch(() => undefined);
+        } catch {
+          // The original failure wins if a closing transport cannot send cancellation.
+        }
+      },
+      progress: (written, total) => options.onProgress?.(written, total),
+    });
+    this.streamingDownloads.set(requestId, receiver);
+    const abort = () => receiver.fail(new FileDownloadCancelledError());
+    options.signal?.addEventListener("abort", abort, { once: true });
+    try {
+      try {
+        void this.sendSessionMessageStrict({
+          type: "fs.download.request",
+          expectedRevision: options.expectedRevision,
+          cwd: options.cwd,
+          path: options.path,
+          requestId,
+        }).catch((error: unknown) => {
+          receiver.fail(error instanceof Error ? error : new Error(String(error)));
+        });
+      } catch (error) {
+        receiver.fail(error instanceof Error ? error : new Error(String(error)));
+      }
+      return await receiver.result;
+    } finally {
+      options.signal?.removeEventListener("abort", abort);
+      this.streamingDownloads.delete(requestId);
+    }
   }
 
   observeFile(input: {
@@ -9590,7 +9696,37 @@ export class DaemonClientCore {
     });
   }
 
+  // COMPAT(codexContextWindow): private extension; keep until every supported host implements it.
+  private requireContextWindowSettings(settings: Record<string, unknown> | null | undefined): void {
+    if (
+      settings &&
+      Object.hasOwn(settings, "context_window") &&
+      this.lastServerInfoMessage?.features?.codexContextWindow !== true
+    ) {
+      throw new Error("Update the host daemon to use Codex context window settings.");
+    }
+  }
+
+  // COMPAT(scheduleAgentSettings): private extension after v0.13.0-personal.1;
+  // remove the gate when every supported daemon implements feature replacement/reset.
+  private requireScheduleAgentSettings(features: unknown): void {
+    if (features !== undefined && !this.lastServerInfoMessage?.features?.scheduleAgentSettings) {
+      throw new Error(
+        "This host does not support schedule feature settings. Update the host daemon before changing schedule features.",
+      );
+    }
+  }
+
   async scheduleCreate(options: CreateScheduleOptions): Promise<ScheduleCreatePayload> {
+    if (options.target.type === "new-agent") {
+      this.requireScheduleAgentSettings(options.target.config.featureValues);
+    }
+    const target =
+      options.target.type === "new-agent"
+        ? normalizeScheduleTarget(options.target)
+        : options.target;
+    if (target.type === "new-agent")
+      this.requireContextWindowSettings(target.config.providerOptions);
     return this.sendCorrelatedSessionRequest({
       requestId: options.requestId,
       timeout: options.timeout,
@@ -9598,7 +9734,7 @@ export class DaemonClientCore {
         type: "schedule/create",
         prompt: options.prompt,
         cadence: options.cadence,
-        target: options.target,
+        target,
         ...(options.name ? { name: options.name } : {}),
         ...(typeof options.maxRuns === "number" ? { maxRuns: options.maxRuns } : {}),
         ...(options.expiresAt ? { expiresAt: options.expiresAt } : {}),
@@ -9691,7 +9827,49 @@ export class DaemonClientCore {
     });
   }
 
-  async scheduleUpdate(options: UpdateScheduleOptions): Promise<ScheduleUpdatePayload> {
+  private async requireCompatibleScheduleUpdate(
+    id: string,
+    patch: ReturnType<typeof normalizeScheduleUpdateConfig>,
+  ): Promise<void> {
+    const changesOptions = patch.providerOptions !== undefined;
+    this.requireScheduleAgentSettings(patch.providerOptions);
+    if (!changesOptions && patch.provider === undefined && patch.model === undefined) return;
+
+    // Older private builds advertised settings support while handling only featureValues updates.
+    const current = await this.scheduleInspect({ id });
+    if (current.error || !current.schedule) throw new Error(current.error ?? "Schedule not found");
+    if (current.supportsProviderOptionsUpdate) return;
+    if (current.schedule.target.type !== "new-agent") return;
+    const config = current.schedule.target.config;
+    const providerChanged =
+      patch.provider !== undefined && patch.provider.trim() !== config.provider;
+    const modelChanged =
+      patch.model !== undefined && (patch.model?.trim() || undefined) !== config.model;
+    if (
+      changesOptions ||
+      ((providerChanged || modelChanged) && Object.keys(config.providerOptions ?? {}).length)
+    ) {
+      throw new Error(
+        "This host does not support providerOptions updates for schedules. Update the host daemon before changing schedule features.",
+      );
+    }
+  }
+
+  async scheduleUpdate(
+    options: UpdateScheduleOptions,
+    compatibilityCheck: "always" | "when-advertised" = "always",
+  ): Promise<ScheduleUpdatePayload> {
+    const patch = options.newAgentConfig && normalizeScheduleUpdateConfig(options.newAgentConfig);
+    this.requireContextWindowSettings(patch?.providerOptions);
+    if (
+      patch &&
+      (patch.providerOptions !== undefined ||
+        ((compatibilityCheck === "always" ||
+          this.lastServerInfoMessage?.features?.scheduleAgentSettings === true) &&
+          (patch.provider !== undefined || patch.model !== undefined)))
+    ) {
+      await this.requireCompatibleScheduleUpdate(options.id, patch);
+    }
     return this.sendCorrelatedSessionRequest({
       requestId: options.requestId,
       timeout: options.timeout,
@@ -9701,7 +9879,7 @@ export class DaemonClientCore {
         ...(options.name !== undefined ? { name: options.name } : {}),
         ...(options.prompt !== undefined ? { prompt: options.prompt } : {}),
         ...(options.cadence !== undefined ? { cadence: options.cadence } : {}),
-        ...(options.newAgentConfig !== undefined ? { newAgentConfig: options.newAgentConfig } : {}),
+        ...(patch === undefined ? {} : { newAgentConfig: patch }),
         ...(options.maxRuns !== undefined ? { maxRuns: options.maxRuns } : {}),
         ...(options.expiresAt !== undefined ? { expiresAt: options.expiresAt } : {}),
       },
@@ -10418,6 +10596,11 @@ export class DaemonClientCore {
   }
 
   private handleFileTransferFrame(frame: FileTransferFrame): void {
+    const download = this.streamingDownloads.get(frame.requestId);
+    if (download) {
+      download.receive(frame);
+      return;
+    }
     if (frame.opcode === FileTransferOpcode.FileBegin) {
       const pending = this.pendingBinaryFileReads.get(frame.requestId);
       if (!pending) {
@@ -10532,6 +10715,16 @@ export class DaemonClientCore {
   ): void {
     const previous = this.connectionState;
     this.connectionState = next;
+    if (next.status !== "connected") {
+      for (const download of this.streamingDownloads.values()) {
+        download.fail(
+          new DaemonConnectionError("Download connection closed", "DAEMON_CONNECTION_LOST", {
+            serverId: this.destinationServerId,
+            cause: this.connectionFailure,
+          }),
+        );
+      }
+    }
     const reasonFromNext =
       next.status === "disconnected" && typeof next.reason === "string" ? next.reason : null;
     const reason = metadata?.reason ?? reasonFromNext;
@@ -10742,6 +10935,13 @@ export class DaemonClientCore {
     try {
       msg = this.owned.normalize(msg);
       msg = this.legacyProviderOptions()?.normalize(msg) ?? msg;
+      normalizeScheduleMessage(msg);
+      if (msg.type === "fs.download.response") {
+        this.streamingDownloads.get(msg.payload.requestId)?.response(msg.payload.error);
+      }
+      if (msg.type === "rpc_error") {
+        this.streamingDownloads.get(msg.payload.requestId)?.fail(new Error(msg.payload.error));
+      }
       if (
         msg.type === "providers_snapshot_update" &&
         this.config.providerSnapshots !== "wire" &&

@@ -140,24 +140,78 @@ function resolveScheduleTarget(args: {
   return { type: "agent", agentId: targetValue };
 }
 
-export function parseScheduleCreateInput(options: {
-  prompt: string;
-  every?: string;
-  cron?: string;
-  timezone?: string;
-  name?: string;
-  target?: string;
-  provider?: string;
+interface ScheduleSettingsFlags {
   mode?: string;
   thinking?: string;
-  cwd?: string;
-  archiveOnFinish?: boolean;
-  host?: string;
-  daemonTarget: import("../../utils/daemon-target.js").DaemonTarget;
-  maxRuns?: string;
-  expiresIn?: string;
-  runNow?: boolean;
-}): CreateScheduleInput {
+  featuresJson?: string;
+  clearFeatures?: boolean;
+  clearMode?: boolean;
+  clearThinking?: boolean;
+}
+
+function parseOptionalSetting(
+  value: string | undefined,
+  clear: boolean | undefined,
+  flag: string,
+): string | null | undefined {
+  if (clear && value !== undefined)
+    throw {
+      code: "CONFLICTING_OPTIONS",
+      message: `--${flag} conflicts with --clear-${flag}`,
+    } satisfies CommandError;
+  if (clear) return null;
+  if (value === undefined) return undefined;
+  if (flag === "thinking" && !value.trim())
+    throw {
+      code: "INVALID_THINKING_OPTION",
+      message: "--thinking cannot be empty",
+    } satisfies CommandError;
+  return value.trim() || null;
+}
+
+function parseFeatureFlags(
+  options: ScheduleSettingsFlags,
+): Record<string, unknown> | null | undefined {
+  if (options.clearFeatures && options.featuresJson !== undefined)
+    throw {
+      code: "CONFLICTING_OPTIONS",
+      message: "--features-json conflicts with --clear-features",
+    } satisfies CommandError;
+  if (options.clearFeatures) return null;
+  if (options.featuresJson === undefined) return undefined;
+  try {
+    const value: unknown = JSON.parse(options.featuresJson);
+    if (!value || typeof value !== "object" || Array.isArray(value))
+      throw new Error("not an object");
+    return value as Record<string, unknown>;
+  } catch {
+    throw {
+      code: "INVALID_FEATURES",
+      message: "--features-json must be a JSON object",
+    } satisfies CommandError;
+  }
+}
+
+export function parseScheduleCreateInput(
+  options: ScheduleSettingsFlags & {
+    prompt: string;
+    every?: string;
+    cron?: string;
+    timezone?: string;
+    name?: string;
+    target?: string;
+    provider?: string;
+    mode?: string;
+    thinking?: string;
+    cwd?: string;
+    archiveOnFinish?: boolean;
+    host?: string;
+    daemonTarget: import("../../utils/daemon-target.js").DaemonTarget;
+    maxRuns?: string;
+    expiresIn?: string;
+    runNow?: boolean;
+  },
+): CreateScheduleInput {
   const prompt = options.prompt.trim();
   if (!prompt) {
     throw {
@@ -186,19 +240,20 @@ export function parseScheduleCreateInput(options: {
   const runOnCreate = resolveRunOnCreate(options.runNow, cadence.type);
 
   const targetValue = options.target?.trim();
-  const modeId = options.mode?.trim();
-  const thinkingOptionId = options.thinking?.trim();
-  if (options.thinking !== undefined && !thinkingOptionId) {
-    throw {
-      code: "INVALID_THINKING_OPTION",
-      message: "--thinking cannot be empty",
-    } satisfies CommandError;
-  }
-  const hasExplicitNewAgentOption =
-    options.provider !== undefined ||
-    options.mode !== undefined ||
-    options.thinking !== undefined ||
-    options.archiveOnFinish !== undefined;
+  const modeId = parseOptionalSetting(options.mode, options.clearMode, "mode");
+  const thinkingOptionId = parseOptionalSetting(
+    options.thinking,
+    options.clearThinking,
+    "thinking",
+  );
+  const features = parseFeatureFlags(options);
+  const hasExplicitNewAgentOption = [
+    options.provider,
+    modeId,
+    thinkingOptionId,
+    features,
+    options.archiveOnFinish,
+  ].some((value) => value !== undefined);
   const createNewAgentTarget = (): ScheduleTarget => {
     const resolvedProviderModel = resolveProviderAndModel({
       provider: options.provider,
@@ -215,6 +270,7 @@ export function parseScheduleCreateInput(options: {
         ...(options.archiveOnFinish !== undefined
           ? { archiveOnFinish: options.archiveOnFinish }
           : {}),
+        ...(features !== undefined ? { providerOptions: features ?? {} } : {}),
       },
     };
   };
@@ -249,7 +305,7 @@ function resolveRunOnCreate(
   return runNow ?? false;
 }
 
-export interface ScheduleUpdateOptionsInput {
+export interface ScheduleUpdateOptionsInput extends ScheduleSettingsFlags {
   daemonTarget: import("../../utils/daemon-target.js").DaemonTarget;
   id: string;
   every?: string;
@@ -438,10 +494,16 @@ function buildNewAgentConfigPatch(
   } else if (options.model !== undefined) {
     patch.model = parseModelOption(options.model);
   }
-  if (options.mode !== undefined) {
-    const trimmed = options.mode.trim();
-    patch.modeId = trimmed.length > 0 ? trimmed : null;
-  }
+  const modeId = parseOptionalSetting(options.mode, options.clearMode, "mode");
+  const thinkingOptionId = parseOptionalSetting(
+    options.thinking,
+    options.clearThinking,
+    "thinking",
+  );
+  const features = parseFeatureFlags(options);
+  if (modeId !== undefined) patch.modeId = modeId;
+  if (thinkingOptionId !== undefined) patch.thinkingOptionId = thinkingOptionId;
+  if (features !== undefined) patch.providerOptions = features;
   if (options.cwd !== undefined) {
     const trimmed = options.cwd.trim();
     if (!trimmed) {

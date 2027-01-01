@@ -231,7 +231,16 @@ export const PASEO_TOOL_CATALOG = {
     label: "Archive agent",
     completedLabel: "Archived agent",
     context: targetAgent(),
-    detail: { inputOrder: ["agentId"] },
+    detail: { inputOrder: ["agentId", "serverId"] },
+  },
+  unarchive_agent: {
+    label: "Unarchive agent",
+    completedLabel: "Unarchived agent",
+    context: targetAgent(),
+    detail: {
+      inputOrder: ["agentId", "serverId"],
+      outputFields: ["agentId", "archivedAt", "changed"],
+    },
   },
   kill_agent: {
     label: "Kill agent",
@@ -392,7 +401,7 @@ export const PASEO_TOOL_CATALOG = {
     label: "Read schedule logs",
     completedLabel: "Read schedule logs",
     context: field("id"),
-    detail: { inputOrder: ["id"] },
+    detail: { inputOrder: ["id", "limit", "before", "status", "runId"] },
   },
   run_schedule_once: {
     label: "Run schedule",

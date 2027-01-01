@@ -18,6 +18,11 @@ export interface ScheduleUpdateOptions extends ScheduleCommandOptions {
   provider?: string;
   model?: string;
   mode?: string;
+  thinking?: string;
+  featuresJson?: string;
+  clearFeatures?: boolean;
+  clearMode?: boolean;
+  clearThinking?: boolean;
   cwd?: string;
   archiveOnFinish?: boolean;
   maxRuns?: string | false;
@@ -40,6 +45,11 @@ export async function runUpdateCommand(
     provider: options.provider,
     model: options.model,
     mode: options.mode,
+    featuresJson: options.featuresJson,
+    clearFeatures: options.clearFeatures,
+    clearMode: options.clearMode,
+    clearThinking: options.clearThinking,
+    thinking: options.thinking,
     cwd: options.cwd,
     archiveOnFinish: options.archiveOnFinish,
     maxRuns: options.maxRuns === false ? undefined : options.maxRuns,

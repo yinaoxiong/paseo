@@ -96,6 +96,34 @@ describe("Paseo tool-call detail presentation", () => {
     });
   });
 
+  it("shows schedule history filters in request order", () => {
+    expect(
+      buildPaseoToolDetailSections(
+        "mcp__paseo__schedule_logs",
+        {
+          runId: "run-3",
+          status: "failed",
+          before: "run-4",
+          limit: 20,
+          id: "schedule-1",
+        },
+        undefined,
+      ),
+    ).toEqual([
+      {
+        kind: "fields",
+        title: "Details",
+        fields: [
+          { label: "ID", value: "schedule-1" },
+          { label: "Limit", value: "20" },
+          { label: "Before", value: "run-4" },
+          { label: "Status", value: "failed" },
+          { label: "Run id", value: "run-3" },
+        ],
+      },
+    ]);
+  });
+
   it("unwraps MCP result envelopes instead of exposing JSON-encoded text", () => {
     expect(
       buildPaseoToolDetailSections(

@@ -139,6 +139,8 @@ export interface UpdateScheduleNewAgentConfig {
   provider?: string;
   model?: string | null;
   modeId?: string | null;
+  thinkingOptionId?: string | null;
+  providerOptions?: Record<string, unknown> | null;
   cwd?: string;
   archiveOnFinish?: boolean;
 }

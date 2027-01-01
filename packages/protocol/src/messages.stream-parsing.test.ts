@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  AgentPermissionRequestPayloadSchema,
+  AgentPermissionResponseSchema,
   AgentTimelineListPromptsResponseMessageSchema,
   AgentStreamMessageSchema,
   FetchAgentTimelineResponseMessageSchema,
@@ -291,6 +293,38 @@ describe("shared messages stream parsing", () => {
     }
   });
 
+  it("round-trips Codex approval durations using existing optional permission fields", () => {
+    const actions = [
+      { id: "accept", label: "Allow once", behavior: "allow", variant: "primary" },
+      { id: "accept_session", label: "Allow for this session", behavior: "allow" },
+      { id: "accept_always", label: "Always allow", behavior: "allow" },
+      { id: "cancel", label: "Cancel", behavior: "deny" },
+    ];
+    const request = {
+      id: "mcp-notepad",
+      provider: "codex",
+      name: "CodexMcpElicitation",
+      kind: "tool",
+      actions,
+      metadata: { _meta: { codex_approval_kind: "mcp_tool_call", persist: ["session", "always"] } },
+    };
+    expect(AgentPermissionRequestPayloadSchema.parse(request)).toEqual(request);
+    for (const action of actions) {
+      const response = { behavior: action.behavior, selectedActionId: action.id };
+      expect(AgentPermissionResponseSchema.parse(response)).toEqual(response);
+    }
+    const legacyRequest = {
+      id: "legacy",
+      provider: "codex",
+      name: "CodexMcpElicitation",
+      kind: "tool",
+    };
+    expect(AgentPermissionRequestPayloadSchema.parse(legacyRequest)).toEqual(legacyRequest);
+    expect(AgentPermissionResponseSchema.parse({ behavior: "allow" })).toEqual({
+      behavior: "allow",
+    });
+  });
+
   it("parses permission request detail compatibly", () => {
     const parsed = AgentStreamMessageSchema.parse({
       type: "agent_stream",
@@ -430,4 +464,33 @@ describe("shared messages stream parsing", () => {
     });
     expect(highlightedParsed.success).toBe(false);
   });
+});
+
+it("retains dynamic option status through current and legacy controls", async () => {
+  const { AgentFeatureSchema, AgentOptionControlSchema } = await import("./messages.js");
+  const { controlsFromFeatures, featuresFromControls } = await import("./option-controls.js");
+  const status = {
+    phase: "pending",
+    appliedValue: "300000",
+    message: "Waiting for the current turn",
+    observedWindow: 285000,
+  };
+  const control = AgentOptionControlSchema.parse({
+    type: "select",
+    key: "context_window",
+    label: "Context",
+    defaultValue: "default",
+    choices: [
+      { value: "default", label: "Default" },
+      { value: "500000", label: "500K" },
+    ],
+    status,
+  });
+  const legacy = featuresFromControls({
+    controls: [control],
+    options: { context_window: "500000" },
+  });
+  expect(legacy[0]).toMatchObject({ value: "500000", status });
+  expect(AgentFeatureSchema.parse(legacy[0])).toEqual(legacy[0]);
+  expect(controlsFromFeatures(legacy)).toEqual([control]);
 });

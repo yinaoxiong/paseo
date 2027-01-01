@@ -1,19 +1,23 @@
-import { createRequire } from "node:module";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-declare const __PASEO_CLI_VERSION__: string | undefined;
-
-interface CliPackageJson {
-  version?: unknown;
-}
+const CLI_PACKAGE_NAMES = new Set(["@getpaseo/cli", "@yinaoxiong/paseo-cli"]);
 
 export function resolveCliVersion(): string {
-  if (typeof __PASEO_CLI_VERSION__ === "string" && __PASEO_CLI_VERSION__.length > 0) {
-    return __PASEO_CLI_VERSION__;
+  // The thin entry and shared esbuild chunks live at different depths under dist/.
+  for (let directory = dirname(fileURLToPath(import.meta.url)); ; directory = dirname(directory)) {
+    const manifest = join(directory, "package.json");
+    if (existsSync(manifest)) {
+      const { name, version } = JSON.parse(readFileSync(manifest, "utf8")) as {
+        name?: string;
+        version?: unknown;
+      };
+      if (name && CLI_PACKAGE_NAMES.has(name) && typeof version === "string" && version.trim()) {
+        return version.trim();
+      }
+    }
+    if (dirname(directory) === directory) break;
   }
-  const require = createRequire(import.meta.url);
-  const packageJson = require("../package.json") as CliPackageJson;
-  if (typeof packageJson.version === "string" && packageJson.version.trim().length > 0) {
-    return packageJson.version.trim();
-  }
-  throw new Error("Unable to resolve @getpaseo/cli version from package.json.");
+  throw new Error("Unable to resolve the Paseo CLI version from package.json.");
 }

@@ -234,3 +234,20 @@ describe("agent feature schemas", () => {
     expect(parsed.capabilities.supportsRewindBoth).toBe(false);
   });
 });
+
+it("preserves requested and applied context state without conflating nominal and usable tokens", () => {
+  const feature = {
+    type: "select",
+    id: "context_window",
+    label: "Context",
+    value: "500000",
+    options: [{ id: "500000", label: "500K" }],
+    status: {
+      phase: "pending",
+      appliedValue: "300000",
+      observedWindow: 285000,
+      message: "Waiting for the current turn",
+    },
+  };
+  expect(AgentFeatureSchema.parse(feature)).toEqual(feature);
+});

@@ -656,3 +656,26 @@ it("validates heartbeat.live outbound responses and update events via zod-aot", 
     });
   }
 });
+
+describe("WS outbound private streaming download validation", () => {
+  it("accepts streaming download results and rejects invalid correlated errors", () => {
+    for (const type of [
+      "fs.download.response",
+      "fs.download.ack.response",
+      "fs.download.cancel.response",
+    ]) {
+      expect(
+        validateWSOutboundMessage({
+          type: "session",
+          message: { type, payload: { requestId: "download", error: null } },
+        }).success,
+      ).toBe(true);
+      expect(
+        validateWSOutboundMessage({
+          type: "session",
+          message: { type, payload: { requestId: "download", error: 123 } },
+        }).success,
+      ).toBe(false);
+    }
+  });
+});

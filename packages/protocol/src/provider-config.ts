@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { AgentProvider, JsonValue } from "./agent-types.js";
-import { AgentProviderSchema } from "./provider-manifest.js";
+import { AgentProviderSchema, BUILTIN_PROVIDER_IDS } from "./provider-manifest.js";
 
 // WebSocket payloads and config files have already crossed JSON serialization. Keeping this as
 // unknown avoids zod-aot's recursive z.json() object-codegen regression.
@@ -218,7 +218,6 @@ export const ProviderOverrideSchema = z.object({
   instanceSettings: z.record(z.string(), JsonWireValueSchema).optional(),
 });
 
-const BUILTIN_PROVIDER_IDS = ["claude", "codex", "copilot", "opencode", "pi", "omp"] as const;
 export const PROVIDER_ID_PATTERN = /^[a-z][a-z0-9-]*$/;
 
 export const ProviderOverridesSchema = z

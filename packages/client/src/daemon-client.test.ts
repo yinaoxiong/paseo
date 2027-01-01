@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, expectTypeOf, test, vi, onTestFinished } from "vitest";
@@ -14200,3 +14201,749 @@ test.each(Object.entries(gatedCalls))(
     expect(mock.sent).toEqual([]);
   },
 );
+
+// --- Private Wave-3 retained client regression tests ---
+
+const nativeRequire = createRequire(
+  createRequire(import.meta.url).resolve("react-native/package.json"),
+);
+const { AbortController: NativeAbortController } = nativeRequire(
+  "abort-controller/dist/abort-controller",
+) as {
+  AbortController: new () => { signal: AbortSignal; abort: () => void };
+};
+
+function scheduleRecord(
+  config: {
+    providerOptions?: Record<string, unknown>;
+    featureValues?: Record<string, unknown>;
+  } = {},
+) {
+  return {
+    id: "s",
+    name: null,
+    prompt: "monitor",
+    cadence: { type: "cron" as const, expression: "0 0 * * *" },
+    target: {
+      type: "new-agent" as const,
+      config: { provider: "codex", cwd: "/repo", model: "old", ...config },
+    },
+    status: "active" as const,
+    createdAt: new Date(0).toISOString(),
+    updatedAt: new Date(0).toISOString(),
+    nextRunAt: null,
+    lastRunAt: null,
+    pausedAt: null,
+    expiresAt: null,
+    maxRuns: null,
+    runs: [],
+  };
+}
+
+test("schedule settings reject unsupported hosts without sending feature mutations", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "settings",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+  const connecting = client.connect();
+  mock.triggerOpen();
+  await connecting;
+  for (const providerOptions of [null, {}, { fast: false, count: 0 }]) {
+    await expect(
+      client.scheduleUpdate({ id: "s", newAgentConfig: { providerOptions } }),
+    ).rejects.toThrow("Update the host daemon");
+  }
+  await expect(
+    client.scheduleCreate({
+      prompt: "monitor",
+      cadence: { type: "cron", expression: "0 0 * * *" },
+      target: { type: "new-agent", config: { provider: "codex", cwd: "/repo", featureValues: {} } },
+    }),
+  ).rejects.toThrow("Update the host daemon");
+  expect(mock.sent).toHaveLength(0);
+});
+
+test("schedule settings preserve JSON values and clear patches through the wire", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "settings",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+  const connecting = client.connect();
+  mock.triggerOpen({ features: { scheduleAgentSettings: true } });
+  await connecting;
+  const config = {
+    provider: "codex",
+    cwd: "/repo",
+    modeId: "auto-review",
+    thinkingOptionId: "low",
+    featureValues: { fast: false, count: 0 },
+  };
+  const creating = client.scheduleCreate({
+    prompt: "monitor",
+    cadence: { type: "cron", expression: "0 0 * * *" },
+    target: { type: "new-agent", config },
+  });
+  const created = parseSentFrame(mock.sent.at(-1));
+  expect(created).toMatchObject({
+    target: {
+      config: {
+        provider: "codex",
+        cwd: "/repo",
+        modeId: "auto-review",
+        thinkingOptionId: "low",
+        providerOptions: config.featureValues,
+      },
+    },
+  });
+  expect(created.target).not.toHaveProperty("config.featureValues");
+  respondToScheduleRequest(mock, created);
+  await creating;
+  const updates = [
+    { featureValues: { fast: true }, providerOptions: null },
+    { featureValues: { fast: true }, providerOptions: {} },
+    { featureValues: { fast: true, count: 0 }, providerOptions: { fast: false } },
+  ];
+  const expected = [null, {}, { fast: false, count: 0 }];
+  for (const [index, newAgentConfig] of updates.entries()) {
+    const count = mock.sent.length;
+    const updating = client.scheduleUpdate({ id: "s", newAgentConfig });
+    const inspecting = parseSentFrame(mock.sent.at(-1));
+    expect(inspecting).toMatchObject({ type: "schedule/inspect", scheduleId: "s" });
+    mock.triggerMessage(
+      wrapSessionMessage({
+        type: "schedule/inspect/response",
+        payload: {
+          requestId: inspecting.requestId,
+          schedule: scheduleRecord(),
+          error: null,
+          supportsProviderOptionsUpdate: true,
+        },
+      }),
+    );
+    await vi.waitFor(() => expect(mock.sent).toHaveLength(count + 2));
+    const request = parseSentFrame(mock.sent.at(-1));
+    expect(request.newAgentConfig).toEqual({ providerOptions: expected[index] });
+    respondToScheduleRequest(mock, request);
+    await updating;
+  }
+});
+
+test("legacy schedule flags do not allow the daemon to silently ignore canonical updates", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "legacy-settings",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+  const connecting = client.connect();
+  mock.triggerOpen({ features: { scheduleAgentSettings: true } });
+  await connecting;
+
+  const updating = client.scheduleUpdate({ id: "s", newAgentConfig: { providerOptions: {} } });
+  const inspecting = parseSentFrame(mock.sent[0]);
+  expect(inspecting).toMatchObject({ type: "schedule/inspect" });
+  mock.triggerMessage(
+    wrapSessionMessage({
+      type: "schedule/inspect/response",
+      payload: {
+        requestId: inspecting.requestId,
+        schedule: scheduleRecord({ featureValues: { fast: false } }),
+        error: null,
+      },
+    }),
+  );
+  await expect(updating).rejects.toThrow("Update the host daemon");
+  expect(mock.sent).toHaveLength(1);
+  const listing = client.scheduleList();
+  const list = parseSentFrame(mock.sent[1]);
+  const { runs: _runs, ...legacy } = scheduleRecord({
+    featureValues: { fast: true, budget: 0 },
+    providerOptions: { fast: false },
+  });
+  mock.triggerMessage(
+    wrapSessionMessage({
+      type: "schedule/list/response",
+      payload: { requestId: list.requestId, schedules: [legacy], error: null },
+    }),
+  );
+  const result = await listing;
+  expect(result.schedules[0]?.target).toEqual({
+    type: "new-agent",
+    config: {
+      provider: "codex",
+      cwd: "/repo",
+      model: "old",
+      providerOptions: { fast: false, budget: 0 },
+    },
+  });
+});
+
+test("schedule settings gate hidden features on old-host identity changes but permit ordinary edits", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "settings",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+  const connecting = client.connect();
+  mock.triggerOpen();
+  await connecting;
+  const record = scheduleRecord({ providerOptions: { fast: false } });
+  const inspect = vi
+    .spyOn(client, "scheduleInspect")
+    .mockResolvedValue({ requestId: "inspect", schedule: record, error: null });
+  await expect(
+    client.scheduleUpdate({ id: "s", newAgentConfig: { model: "new" } }),
+  ).rejects.toThrow("Update the host daemon");
+  await expect(
+    client.scheduleUpdate({ id: "s", newAgentConfig: { provider: "claude" } }),
+  ).rejects.toThrow("Update the host daemon");
+  expect(mock.sent).toHaveLength(0);
+  const update = client.scheduleUpdate({
+    id: "s",
+    prompt: "edited",
+    newAgentConfig: { provider: "codex", model: "old" },
+  });
+  await vi.waitFor(() => expect(mock.sent).toHaveLength(1));
+  const request = parseSentFrame(mock.sent[0]);
+  respondToScheduleRequest(mock, request);
+  await update;
+  expect(inspect).toHaveBeenCalledTimes(3);
+  // Prompt-only App edits omit canonicalized identity fields, even with hidden features.
+  const ordinary = client.scheduleUpdate({
+    id: "s",
+    prompt: "ordinary edit",
+    newAgentConfig: { cwd: "/repo" },
+  });
+  const ordinaryRequest = parseSentFrame(mock.sent.at(-1));
+  expect(ordinaryRequest).toMatchObject({
+    prompt: "ordinary edit",
+    newAgentConfig: { cwd: "/repo" },
+  });
+  respondToScheduleRequest(mock, ordinaryRequest);
+  await ordinary;
+  expect(inspect).toHaveBeenCalledTimes(3);
+});
+
+test("streaming download acknowledges only after the file sink has written its block", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "download-client",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+  const connected = client.connect();
+  mock.triggerOpen({ features: { streamingFileDownloads: true } });
+  await connected;
+  let releaseWrite: () => void = () => {};
+  const durableWrite = new Promise<void>((resolve) => {
+    releaseWrite = resolve;
+  });
+  const written: Uint8Array[] = [];
+  const download = client.downloadFile({
+    signal: new NativeAbortController().signal,
+    cwd: "/tmp/project",
+    path: "file.txt",
+    expectedRevision: "revision-1",
+    requestId: "stream-test",
+    sink: {
+      abort: async () => {},
+      begin: async () => {},
+      write: async (chunk) => {
+        written.push(chunk);
+        await durableWrite;
+      },
+    },
+  });
+  expect(parseSentFrame(mock.sent[0])).toMatchObject({
+    type: "fs.download.request",
+    requestId: "stream-test",
+    expectedRevision: "revision-1",
+  });
+  mock.triggerMessage(
+    encodeFileTransferFrame({
+      opcode: FileTransferOpcode.FileBegin,
+      requestId: "stream-test",
+      metadata: {
+        mime: "text/plain",
+        size: 5,
+        encoding: "binary",
+        modifiedAt: "2026-10-13T00:00:00Z",
+        fileName: "file.txt",
+        revision: "revision-1",
+      },
+    }),
+  );
+  await expect.poll(() => mock.sent.length).toBe(2);
+  expect(JSON.parse(assertStr(mock.sent[1])).message).toMatchObject({
+    type: "fs.download.ack.request",
+    bytesWritten: 0,
+  });
+  mock.triggerMessage(
+    encodeFileTransferFrame({
+      opcode: FileTransferOpcode.FileChunk,
+      requestId: "stream-test",
+      payload: "hello",
+    }),
+  );
+  await expect.poll(() => written.length).toBe(1);
+  expect(mock.sent).toHaveLength(2);
+  releaseWrite();
+  await expect.poll(() => mock.sent.length).toBe(3);
+  expect(JSON.parse(assertStr(mock.sent[2])).message).toMatchObject({
+    type: "fs.download.ack.request",
+    bytesWritten: 5,
+  });
+  mock.triggerMessage(
+    encodeFileTransferFrame({ opcode: FileTransferOpcode.FileEnd, requestId: "stream-test" }),
+  );
+  mock.triggerMessage(
+    wrapSessionMessage({
+      type: "fs.download.response",
+      payload: { requestId: "stream-test", error: null },
+    }),
+  );
+  await expect(download).resolves.toMatchObject({
+    size: 5,
+    fileName: "file.txt",
+    revision: "revision-1",
+  });
+  expect(new TextDecoder().decode(written[0])).toBe("hello");
+});
+
+test("streaming download rejects premature completion and aborts its destination", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "stream-incomplete",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+  const connected = client.connect();
+  mock.triggerOpen({ features: { streamingFileDownloads: true } });
+  await connected;
+  let aborted = 0;
+  const download = client.downloadFile({
+    cwd: "/tmp",
+    path: "file.bin",
+    requestId: "incomplete",
+    sink: {
+      begin: async () => {},
+      write: async () => {},
+      abort: async () => {
+        aborted += 1;
+      },
+    },
+  });
+  const rejection = expect(download).rejects.toThrow("final frame");
+  mock.triggerMessage(
+    wrapSessionMessage({
+      type: "fs.download.response",
+      payload: { requestId: "incomplete", error: null },
+    }),
+  );
+  await rejection;
+  expect(aborted).toBe(1);
+});
+
+test("streaming download cancellation cannot acknowledge a late file write", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "stream-cancel",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+  const connected = client.connect();
+  mock.triggerOpen({ features: { streamingFileDownloads: true } });
+  await connected;
+  const controller = new NativeAbortController();
+  let release: () => void = () => {};
+  const pendingWrite = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let started = 0;
+  let aborted = 0;
+  const download = client.downloadFile({
+    cwd: "/tmp",
+    path: "file.bin",
+    requestId: "cancel-write",
+    signal: controller.signal,
+    sink: {
+      begin: async () => {},
+      write: async () => {
+        started += 1;
+        await pendingWrite;
+      },
+      abort: async () => {
+        aborted += 1;
+      },
+    },
+  });
+  mock.triggerMessage(
+    encodeFileTransferFrame({
+      opcode: FileTransferOpcode.FileBegin,
+      requestId: "cancel-write",
+      metadata: {
+        mime: "application/octet-stream",
+        size: 1,
+        encoding: "binary",
+        modifiedAt: "2026-10-13T00:00:00Z",
+      },
+    }),
+  );
+  await expect.poll(() => mock.sent.length).toBe(2);
+  mock.triggerMessage(
+    encodeFileTransferFrame({
+      opcode: FileTransferOpcode.FileChunk,
+      requestId: "cancel-write",
+      payload: new Uint8Array([42]),
+    }),
+  );
+  await expect.poll(() => started).toBe(1);
+  const rejection = expect(download).rejects.toThrow("Download cancelled");
+  controller.abort();
+  await rejection;
+  expect(aborted).toBe(1);
+  expect(JSON.parse(assertStr(mock.sent.at(-1))).message.type).toBe("fs.download.cancel.request");
+  release();
+  await pendingWrite;
+  await Promise.resolve();
+  expect(mock.sent).toHaveLength(3);
+});
+
+test("streaming download disconnect keeps its host error and never ACKs a late write after reconnect", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "stream-disconnect",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+  const connected = client.connect();
+  mock.triggerOpen({ features: { streamingFileDownloads: true } });
+  await connected;
+  let releaseWrite: () => void = () => {};
+  const pendingWrite = new Promise<void>((resolve) => {
+    releaseWrite = resolve;
+  });
+  const write = vi.fn(async () => pendingWrite);
+  const abort = vi.fn(async () => {});
+  const download = client.downloadFile({
+    cwd: "/tmp",
+    path: "file.bin",
+    requestId: "disconnect-write",
+    sink: { begin: async () => {}, write, abort },
+  });
+  const rejected = expect(download).rejects.toMatchObject({
+    name: "DaemonConnectionError",
+    code: "DAEMON_CONNECTION_LOST",
+    serverId: "srv_test_1",
+    message: "Download connection closed",
+  });
+  mock.triggerMessage(
+    encodeFileTransferFrame({
+      opcode: FileTransferOpcode.FileBegin,
+      requestId: "disconnect-write",
+      metadata: {
+        mime: "application/octet-stream",
+        size: 1,
+        encoding: "binary",
+        modifiedAt: "",
+      },
+    }),
+  );
+  await expect.poll(() => mock.sent.length).toBe(2);
+  mock.triggerMessage(
+    encodeFileTransferFrame({
+      opcode: FileTransferOpcode.FileChunk,
+      requestId: "disconnect-write",
+      payload: new Uint8Array([42]),
+    }),
+  );
+  await expect.poll(() => write.mock.calls.length).toBe(1);
+
+  mock.triggerClose();
+  await rejected;
+  expect(abort).toHaveBeenCalledTimes(1);
+  // The dropped transport must not receive a cancellation or a write ACK.
+  expect(mock.sent).toHaveLength(2);
+
+  const reconnected = client.connect();
+  mock.triggerOpen({ features: { streamingFileDownloads: true } });
+  await reconnected;
+  const sentAfterReconnect = [...mock.sent];
+  releaseWrite();
+  await pendingWrite;
+  await Promise.resolve();
+  await Promise.resolve();
+
+  expect(mock.sent).toEqual(sentAfterReconnect);
+  expect(abort).toHaveBeenCalledTimes(1);
+});
+
+test("streaming download with an already aborted native signal sends no request", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "native-pre-abort",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+  const connected = client.connect();
+  mock.triggerOpen({ features: { streamingFileDownloads: true } });
+  await connected;
+  const controller = new NativeAbortController();
+  controller.abort();
+  const begin = vi.fn();
+  await expect(
+    client.downloadFile({
+      cwd: "/tmp",
+      path: "file.bin",
+      signal: controller.signal,
+      sink: { begin, write: async () => {}, abort: async () => {} },
+    }),
+  ).rejects.toMatchObject({ name: "FileDownloadCancelledError" });
+  expect(mock.sent).toEqual([]);
+  expect(begin).not.toHaveBeenCalled();
+});
+
+test("streaming download against an old Host sends no unsupported message", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "old-host-download",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+  const connected = client.connect();
+  mock.triggerOpen();
+  await connected;
+  await expect(
+    client.downloadFile({
+      cwd: "/tmp",
+      path: "file.bin",
+      sink: { begin: async () => {}, write: async () => {}, abort: async () => {} },
+    }),
+  ).rejects.toThrow("Update the Host");
+  expect(mock.sent).toEqual([]);
+});
+
+test("streaming download cancelled from progress never acknowledges the cancelled write", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "progress-cancel",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+  const connected = client.connect();
+  mock.triggerOpen({ features: { streamingFileDownloads: true } });
+  await connected;
+  const controller = new AbortController();
+  const download = client.downloadFile({
+    cwd: "/tmp",
+    path: "file.bin",
+    requestId: "progress-cancel",
+    signal: controller.signal,
+    onProgress: (written) => {
+      if (written > 0) controller.abort();
+    },
+    sink: { begin: async () => {}, write: async () => {}, abort: async () => {} },
+  });
+  const rejected = expect(download).rejects.toThrow("Download cancelled");
+  mock.triggerMessage(
+    encodeFileTransferFrame({
+      opcode: FileTransferOpcode.FileBegin,
+      requestId: "progress-cancel",
+      metadata: { mime: "application/octet-stream", size: 1, encoding: "binary", modifiedAt: "" },
+    }),
+  );
+  await expect.poll(() => mock.sent.length).toBe(2);
+  mock.triggerMessage(
+    encodeFileTransferFrame({
+      opcode: FileTransferOpcode.FileChunk,
+      requestId: "progress-cancel",
+      payload: new Uint8Array([42]),
+    }),
+  );
+  await rejected;
+  expect(mock.sent).toHaveLength(3);
+  expect(JSON.parse(assertStr(mock.sent[2])).message.type).toBe("fs.download.cancel.request");
+});
+
+test("context settings require host capability before agent or schedule mutation", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "context-settings",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+  const connecting = client.connect();
+  mock.triggerOpen({ features: { scheduleAgentSettings: true } });
+  await connecting;
+  const featureValues = { context_window: "300000" };
+  await expect(
+    client.createAgent({ provider: "codex", cwd: "/repo", featureValues }),
+  ).rejects.toThrow("Update the host daemon");
+  await expect(client.setAgentFeature("a", "context_window", "500000")).rejects.toThrow(
+    "Update the host daemon",
+  );
+  await expect(
+    client.scheduleCreate({
+      prompt: "work",
+      cadence: { type: "cron", expression: "0 0 * * *" },
+      target: { type: "new-agent", config: { provider: "codex", cwd: "/repo", featureValues } },
+    }),
+  ).rejects.toThrow("Update the host daemon");
+  await expect(
+    client.scheduleUpdate({ id: "s", newAgentConfig: { featureValues } }),
+  ).rejects.toThrow("Update the host daemon");
+  expect(mock.sent).toHaveLength(0);
+});
+
+test.each([undefined, false])(
+  "context options cannot bypass an unsupported host: %s",
+  async (support) => {
+    const mock = createMockTransport();
+    const client = new DaemonClient({
+      url: "ws://test",
+      clientId: "context-modern",
+      reconnect: { enabled: false },
+      transportFactory: () => mock.transport,
+    });
+    clients.push(client);
+    const connecting = client.connect();
+    mock.triggerOpen({
+      features: {
+        providerOptionControls: true,
+        scheduleAgentSettings: true,
+        ...(support === undefined ? {} : { codexContextWindow: support }),
+      },
+    });
+    await connecting;
+    const providerOptions = { context_window: "500000" };
+    for (const mutate of [
+      () => client.createAgent({ provider: "codex", cwd: "/repo", providerOptions }),
+      () =>
+        client.createWorkspace({
+          source: { kind: "directory", path: "/repo" },
+          agent: { provider: "codex", cwd: "/repo", providerOptions },
+        }),
+      () =>
+        client.createWorkspace({
+          source: { kind: "directory", path: "/repo" },
+          agent: { provider: "codex", cwd: "/repo", featureValues: providerOptions },
+        }),
+      () => client.setAgentOptions("a", { context_window: null }),
+      () => client.applyAgentConfig("a", { options: providerOptions }),
+      () => client.applyAgentConfig("a", { featureValues: providerOptions }),
+      () =>
+        client.scheduleCreate({
+          prompt: "work",
+          cadence: { type: "cron", expression: "0 0 * * *" },
+          target: {
+            type: "new-agent",
+            config: { provider: "codex", cwd: "/repo", providerOptions },
+          },
+        }),
+    ]) {
+      await expect(mutate()).rejects.toThrow("Update the host daemon");
+      expect(mock.sent).toHaveLength(0);
+    }
+  },
+);
+
+test("supported context options keep Normal and false values in the canonical request", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "context-supported",
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+  const connecting = client.connect();
+  mock.triggerOpen({
+    features: { providerOptionControls: true, codexContextWindow: true, agentConfigApply: true },
+  });
+  await connecting;
+  const options = { context_window: "500000", service_tier: "default", fast_mode: false };
+  const setting = client.setAgentOptions("a", options);
+  expect(mock.sent).toHaveLength(1);
+  const request = parseSentFrame(mock.sent[0]);
+  expect(request).toMatchObject({
+    type: "agent.config.apply.request",
+    agentId: "a",
+    config: { options },
+  });
+  mock.triggerMessage(
+    wrapSessionMessage({
+      type: "agent.config.apply.response",
+      payload: { requestId: request.requestId, agentId: "a", accepted: true, error: null },
+    }),
+  );
+  await expect(setting).resolves.toBeNull();
+});
+
+test("preserves legacy schedule option aliases as canonical wire values", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    logger: createMockLogger(),
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+  const connected = client.connect();
+  mock.triggerOpen({ features: { scheduleAgentSettings: true } });
+  await connected;
+  const response = client.scheduleCreate({
+    requestId: "legacy-schedule",
+    prompt: "check",
+    cadence: { type: "cron", expression: "0 0 * * *" },
+    target: {
+      type: "new-agent",
+      config: {
+        provider: "claude",
+        cwd: "/tmp/project",
+        featureValues: { fast: true, count: 0 },
+        providerOptions: { fast: false },
+      },
+    },
+  });
+  const request = parseSentFrame(mock.sent[0]);
+  expect(request.type).toBe("schedule/create");
+  expect(request.requestId).toBe("legacy-schedule");
+  expect(request.target.config.providerOptions).toEqual({ fast: false, count: 0 });
+  expect(request.target.config.providerOptions.fast).toBe(false);
+  respondToScheduleRequest(mock, request);
+  await expect(response).resolves.toEqual({
+    requestId: "legacy-schedule",
+    schedule: null,
+    error: null,
+  });
+});

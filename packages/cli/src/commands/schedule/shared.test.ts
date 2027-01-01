@@ -361,3 +361,70 @@ describe("compileEveryPresetToCron", () => {
     expect(() => compileEveryPresetToCron(value)).toThrow("Invalid duration format");
   });
 });
+
+describe("schedule settings flags", () => {
+  test("allows a model-only edit without requiring a provider", () => {
+    expect(
+      parseScheduleUpdateInput({
+        daemonTarget: baseOptions.daemonTarget,
+        id: "s",
+        model: "gpt-5.4",
+      }),
+    ).toEqual({
+      id: "s",
+      newAgentConfig: { model: "gpt-5.4" },
+    });
+  });
+
+  test("keeps JSON types and supports update replacement/clearing", () => {
+    expect(
+      parseScheduleCreateInput({ ...baseCron, featuresJson: '{"fast":false,"budget":0}' }).target,
+    ).toMatchObject({
+      config: { providerOptions: { fast: false, budget: 0 } },
+    });
+    expect(
+      parseScheduleUpdateInput({
+        daemonTarget: baseOptions.daemonTarget,
+        id: "s",
+        thinking: "low",
+        featuresJson: '{"fast":false}',
+      }),
+    ).toEqual({
+      id: "s",
+      newAgentConfig: { thinkingOptionId: "low", providerOptions: { fast: false } },
+    });
+    expect(
+      parseScheduleUpdateInput({
+        daemonTarget: baseOptions.daemonTarget,
+        id: "s",
+        clearThinking: true,
+        clearMode: true,
+        clearFeatures: true,
+      }),
+    ).toEqual({
+      id: "s",
+      newAgentConfig: { thinkingOptionId: null, modeId: null, providerOptions: null },
+    });
+  });
+  test.each(["[]", "null", '"true"', "{"])("rejects non-object features %s", (featuresJson) => {
+    expect(() => parseScheduleCreateInput({ ...baseCron, featuresJson })).toThrow();
+  });
+  test("rejects conflicting clear flags", () => {
+    expect(() =>
+      parseScheduleUpdateInput({
+        daemonTarget: baseOptions.daemonTarget,
+        id: "s",
+        featuresJson: "{}",
+        clearFeatures: true,
+      }),
+    ).toThrow();
+    expect(() =>
+      parseScheduleUpdateInput({
+        daemonTarget: baseOptions.daemonTarget,
+        id: "s",
+        thinking: "low",
+        clearThinking: true,
+      }),
+    ).toThrow();
+  });
+});

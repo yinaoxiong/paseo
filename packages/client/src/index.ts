@@ -200,6 +200,7 @@ import {
   type AccessAccountsSnapshot,
   type AccessSessionEvictTarget,
   type CreateAgentRequestOptions,
+  type UpdateScheduleOptions,
 } from "./daemon-client.js";
 import { toRequestOptions, type PaseoRequestOptions } from "./request-options/index.js";
 export type { PaseoRequestOptions };
@@ -888,6 +889,12 @@ export interface PaseoAgentQueueHandle {
   ): () => void;
 }
 
+export interface AgentUnarchiveResult {
+  agentId: string;
+  archivedAt: null;
+  changed: boolean;
+}
+
 export interface PaseoAgentHandle {
   readonly id: string;
   readonly address: AgentAddress;
@@ -952,7 +959,7 @@ export interface PaseoAgentHandle {
   cancel(options?: PaseoRequestOptions): Promise<void>;
   /** Permanently deletes the agent and its history. Use `archive()` to keep them. */
   delete(options?: PaseoRequestOptions): Promise<void>;
-  unarchive(options?: PaseoRequestOptions): Promise<void>;
+  unarchive(options?: PaseoRequestOptions): Promise<AgentUnarchiveResult>;
   clearAttention(options?: PaseoRequestOptions): Promise<void>;
   update(patch: PaseoAgentUpdatePatch, options?: PaseoRequestOptions): Promise<void>;
   /**
@@ -1551,7 +1558,18 @@ export function createPaseoApi(
       },
     },
     usage: createUsageActions(daemonClient),
-    schedules: createScheduleActions(daemonClient),
+    schedules: createScheduleActions(
+      new Proxy(daemonClient, {
+        get(target, prop) {
+          if (prop === "scheduleUpdate") {
+            return (options: UpdateScheduleOptions) =>
+              target.scheduleUpdate(options, "when-advertised");
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }),
+    ),
     config: {
       get: (requestId) => daemonClient.getDaemonConfig(requestId),
       patch: (patch, requestId) => daemonClient.patchDaemonConfig(patch, requestId),
@@ -2052,8 +2070,17 @@ function createAgentHandleFactory(
         current = null;
       },
       unarchive: async (options) => {
-        await daemonClient.unarchiveAgent(id, toRequestOptions(options));
+        const { agentId, changed } = await daemonClient.unarchiveAgentWithReceipt(
+          id,
+          toRequestOptions(options),
+        );
+        if (agentId !== id || changed === undefined)
+          throw Object.assign(
+            new Error("Unarchive outcome is unknown. Check the same agent before retrying."),
+            { outcome: "unknown" },
+          );
         if (current) current = { ...current, archivedAt: null };
+        return { agentId, archivedAt: null, changed };
       },
       clearAttention: async (options) => {
         const { agents } = await daemonClient.clearAgentAttentionWithSnapshots(

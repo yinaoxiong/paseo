@@ -185,6 +185,13 @@ export interface AgentFeatureSelect {
   desktopTrigger?: "icon" | "label";
   value: string | null;
   options: AgentSelectOption[];
+  /** Requested selection may be queued while the provider is busy. */
+  status?: {
+    phase: "applied" | "pending" | "applying" | "error";
+    appliedValue: string;
+    message: string;
+    observedWindow?: number;
+  };
 }
 
 export type AgentFeature = AgentFeatureToggle | AgentFeatureSelect;
